@@ -2,6 +2,7 @@ on:
   push:
     branches:
       - main
+      - production-djg-candle
   pull_request:
 
 name: Continuous integration
@@ -50,7 +51,7 @@ jobs:
         with:
           key: ${{ matrix.os }}-${{ steps.cpu.outputs.model }}
           # Save only from main
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/production-djg-candle' }}
 
       - name: Run macos with metal
         if: matrix.os == 'macOS-latest'
@@ -116,7 +117,7 @@ jobs:
         with:
           key: ${{ matrix.os }}-${{ steps.cpu.outputs.model }}
           # Save only from main
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/production-djg-candle' }}
       - name: Install lld (Linux only)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lld
@@ -173,5 +174,5 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
         with:
           key: ${{ steps.cpu.outputs.model }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/production-djg-candle' }}
       - run: cargo clippy --workspace --tests --examples --benches -- -D warnings
