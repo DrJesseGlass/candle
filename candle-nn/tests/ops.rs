@@ -355,6 +355,47 @@ fn rope_thd(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn log1p(device: &Device) -> Result<()> {
+    let xs = [
+        -0.9f32, -0.5, -0.34, -0.33, -0.1, -1e-5, -1e-20, 0., 1e-30, 1e-12, 4.1e-9, 3e-7, 1e-3,
+        0.1, 0.49, 0.5, 0.51, 1., 3., 1e4, 1e30,
+    ];
+    let var = candle::Var::new(&xs, device)?;
+    let ys = candle_nn::ops::log1p(&var)?;
+    let grads = ys.sum_all()?.backward()?;
+    let grad = grads.get(&var).unwrap().to_vec1::<f32>()?;
+    for ((&x, y), g) in xs.iter().zip(ys.to_vec1::<f32>()?).zip(grad) {
+        let (x, y, g) = (x as f64, y as f64, g as f64);
+        assert!(
+            (y - x.ln_1p()).abs() <= 1e-5 * x.ln_1p().abs(),
+            "log1p({x:e}): got {y:e}, expected {:e}",
+            x.ln_1p()
+        );
+        assert!(
+            (g * (1. + x) - 1.).abs() <= 1e-5,
+            "log1p'({x:e}): got {g:e}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn log1p_f64() -> Result<()> {
+    let xs = [
+        -0.9f64, -0.34, -0.33, -0.1, -1e-20, 0., 1e-300, 1e-30, 1e-12, 1e-3, 0.1, 0.49, 0.5, 0.51,
+        3.,
+    ];
+    let ys = candle_nn::ops::log1p(&Tensor::new(&xs, &Device::Cpu)?)?.to_vec1::<f64>()?;
+    for (x, y) in xs.iter().zip(ys) {
+        assert!(
+            (y - x.ln_1p()).abs() <= 1e-15 * x.ln_1p().abs(),
+            "log1p({x:e}): got {y:e}, expected {:e}",
+            x.ln_1p()
+        );
+    }
+    Ok(())
+}
+
 fn sigmoid(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
     let tensor = Tensor::new(data, device)?;
@@ -380,3 +421,4 @@ test_device!(
 test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal);
 test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal);
 test_device!(sigmoid, sigmoid_cpu, sigmoid_gpu, sigmoid_metal);
+test_device!(log1p, log1p_cpu, log1p_gpu, log1p_metal);

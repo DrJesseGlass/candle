@@ -28,6 +28,37 @@ pub fn softmax<D: candle::shape::Dim>(xs: &Tensor, dim: D) -> Result<Tensor> {
     num.broadcast_div(&den)
 }
 
+/// Computes `log(1 + x)` element-wise, staying accurate when `x` is close to zero.
+///
+/// `(x + 1).log()` loses the digits of `x` that are below the float epsilon, and returns exactly
+/// zero once `1 + x` rounds to one. Close to zero this uses `log(1 + x) = 2 atanh(w)` with
+/// `w = x / (2 + x)` instead, summed as a series in `w`. This only requires multiplications and
+/// additions, so the result is also accurate on backends where the kernels are compiled with
+/// fast-math (the default on metal) and `log` is imprecise around one.
+///
+/// ```rust
+/// use candle::{Tensor, Device};
+/// let a = Tensor::new(&[0f32, 1e-10, 1.], &Device::Cpu)?;
+/// let a = candle_nn::ops::log1p(&a)?;
+/// assert_eq!(a.to_vec1::<f32>()?, &[0., 1e-10, 2f32.ln()]);
+/// # Ok::<(), candle::Error>(())
+/// ```
+pub fn log1p(xs: &Tensor) -> Result<Tensor> {
+    // The series is used for |w| < 0.2, i.e. x in (-1/3, 1/2), where the truncation error
+    // w^(2 * terms) / (2 * terms + 1) is below the float epsilon.
+    let terms = if xs.dtype() == DType::F64 { 12 } else { 6 };
+    let w = (xs / (xs + 2.0)?)?;
+    let w2 = w.sqr()?;
+    let mut series = w2.affine(0.0, 1.0 / (2 * terms - 1) as f64)?;
+    for k in (0..terms - 1).rev() {
+        series = (series * &w2)?.affine(1.0, 1.0 / (2 * k + 1) as f64)?;
+    }
+    let near_zero = (&w * series)?.affine(2.0, 0.0)?;
+    w.abs()?
+        .lt(0.2)?
+        .where_cond(&near_zero, &(xs + 1.0)?.log()?)
+}
+
 pub fn log_softmax<D: candle::shape::Dim>(xs: &Tensor, d: D) -> Result<Tensor> {
     let d = d.to_index(xs.shape(), "log-softmax")?;
     let max = xs.max_keepdim(d)?;
