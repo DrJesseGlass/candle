@@ -15,6 +15,7 @@ use half::{bf16, f16};
 pub mod cudnn;
 mod device;
 mod error;
+pub mod lazy;
 mod utils;
 pub use device::{CudaDevice, DeviceId};
 pub use error::{CudaError, WrapErr};
@@ -380,13 +381,26 @@ impl<U: UnaryOpT> Map1 for U {
         dev: &CudaDevice,
         layout: &Layout,
     ) -> Result<CudaSlice<T>> {
+        UnaryKernel(U::KERNEL).f(src, dev, layout)
+    }
+}
+
+/// Unary op identified by its kernel name, as stored in lazy graphs.
+pub(crate) struct UnaryKernel(pub &'static str);
+impl Map1 for UnaryKernel {
+    fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
+        &self,
+        src: &CudaSlice<T>,
+        dev: &CudaDevice,
+        layout: &Layout,
+    ) -> Result<CudaSlice<T>> {
         let shape = layout.shape();
         let dims = shape.dims();
         let el_count = shape.elem_count();
         let cfg = LaunchConfig::for_num_elems(el_count as u32);
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
-        let func = dev.get_or_load_func(&kernel_name::<T>(U::KERNEL), &kernels::UNARY)?;
+        let func = dev.get_or_load_func(&kernel_name::<T>(self.0), &kernels::UNARY)?;
         // SAFETY: Set later by running the kernel.
         let mut out = unsafe { dev.alloc::<T>(el_count)? };
         let mut builder = func.builder();
@@ -1097,6 +1111,21 @@ impl<U: crate::op::BinaryOpT> Map2 for U {
         rhs_l: &Layout,
         dev: &CudaDevice,
     ) -> Result<CudaSlice<T>> {
+        BinaryKernel(U::KERNEL).f(lhs, lhs_l, rhs, rhs_l, dev)
+    }
+}
+
+/// Binary op identified by its kernel name, as stored in lazy graphs.
+pub(crate) struct BinaryKernel(pub &'static str);
+impl Map2 for BinaryKernel {
+    fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
+        &self,
+        lhs: &CudaSlice<T>,
+        lhs_l: &Layout,
+        rhs: &CudaSlice<T>,
+        rhs_l: &Layout,
+        dev: &CudaDevice,
+    ) -> Result<CudaSlice<T>> {
         let shape = lhs_l.shape();
         let dims = shape.dims();
         let elem_count = shape.elem_count();
@@ -1108,7 +1137,7 @@ impl<U: crate::op::BinaryOpT> Map2 for U {
         };
         let lhs = &lhs.slice(lhs_l.start_offset()..);
         let rhs = &rhs.slice(rhs_l.start_offset()..);
-        let func = dev.get_or_load_func(&kernel_name::<T>(U::KERNEL), &kernels::BINARY)?;
+        let func = dev.get_or_load_func(&kernel_name::<T>(self.0), &kernels::BINARY)?;
         // SAFETY: Set later by running the kernel.
         let out = unsafe { dev.alloc::<T>(elem_count)? };
         let mut builder = func.builder();

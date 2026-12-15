@@ -1413,6 +1413,14 @@ mod tests {
     use crate::ops::{layer_norm, rms_norm, softmax_last_dim};
     use candle::{Device, Result, Shape, Tensor};
 
+    /// Eager device the lazy results are compared against.
+    fn reference_device() -> Result<Device> {
+        #[cfg(feature = "metal")]
+        return Device::new_metal(0);
+        #[cfg(not(feature = "metal"))]
+        Device::new_cuda(0)
+    }
+
     fn run_cmp<F>(mut f: F, devices: &[&Device]) -> Result<()>
     where
         F: FnMut(&Device) -> Result<Tensor>,
@@ -1468,23 +1476,15 @@ mod tests {
 
             let t1 = src.affine(1.25, 0.0)?;
             let result = softmax_last_dim(&t1)?;
+            // Exact values differ between backends by a few ulps.
             assert_eq!(
-                result.to_vec1::<f32>()?,
-                &[
-                    0.00011306652,
-                    0.0003946411,
-                    0.0013774326,
-                    0.004807711,
-                    0.016780565,
-                    0.058569912,
-                    0.20442909,
-                    0.7135276
-                ]
+                candle::test_utils::to_vec1_round(&result, 6)?,
+                &[0.000113, 0.000395, 0.001377, 0.004808, 0.016781, 0.05857, 0.204429, 0.713528]
             );
             Ok(result)
         };
 
-        run_cmp(softmax, &[&Device::new_lazy(0)?, &Device::new_metal(0)?])?;
+        run_cmp(softmax, &[&Device::new_lazy(0)?, &reference_device()?])?;
 
         Ok(())
     }
@@ -1512,7 +1512,7 @@ mod tests {
             );
             Ok(result)
         };
-        run_cmp(rms_norm, &[&Device::new_lazy(0)?, &Device::new_metal(0)?])?;
+        run_cmp(rms_norm, &[&Device::new_lazy(0)?, &reference_device()?])?;
         Ok(())
     }
 
@@ -1533,7 +1533,7 @@ mod tests {
                 .to_dtype(candle::DType::F32)
         };
 
-        run_cmp(lnorm, &[&Device::new_lazy(0)?, &Device::new_metal(0)?])?;
+        run_cmp(lnorm, &[&Device::new_lazy(0)?, &reference_device()?])?;
         Ok(())
     }
 }

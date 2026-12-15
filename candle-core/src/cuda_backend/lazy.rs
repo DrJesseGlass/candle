@@ -1,0 +1,711 @@
+//! Lazy graph execution on CUDA.
+//!
+//! Buffers are untyped byte allocations so that the memory planner can reuse them across
+//! dtypes. Kernels see them through borrowed, typed `CudaStorage` views.
+use super::{
+    BinaryKernel, CudaDevice, CudaStorage, CudaStorageSlice, Map1, Map2, UnaryKernel, WrapErr,
+};
+use crate::backend::{BackendDevice, BackendStorage};
+use crate::lazy::custom::{CustomOp, LazyCustomFn, LazyCustomOp};
+use crate::lazy::ops::LazyOp;
+use crate::lazy::{
+    BufferId, CachedPlan, LazyAllocator, LazyBackend, LazyBuffer, LazyError::*, LazyStorage,
+    MemoryPlan, Op,
+};
+use crate::{CpuStorage, DType, Layout, Result, Shape};
+use cudarc::driver::{CudaSlice, DevicePtr};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex, Weak};
+
+#[derive(Clone, Debug)]
+pub struct LazyCudaBuffer(Arc<CudaSlice<u8>>);
+
+impl PartialEq for LazyCudaBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl LazyBuffer for LazyCudaBuffer {}
+
+impl LazyCudaBuffer {
+    pub fn len_bytes(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// A `CudaStorage` aliasing memory owned by a `LazyCudaBuffer`.
+/// The typed slice is leaked on drop so the memory is never freed twice.
+pub struct BorrowedStorage(ManuallyDrop<CudaStorage>);
+
+impl std::ops::Deref for BorrowedStorage {
+    type Target = CudaStorage;
+    fn deref(&self) -> &CudaStorage {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for BorrowedStorage {
+    fn deref_mut(&mut self) -> &mut CudaStorage {
+        &mut self.0
+    }
+}
+
+impl Drop for BorrowedStorage {
+    fn drop(&mut self) {
+        // SAFETY: the storage is not used again after this point.
+        let storage = unsafe { ManuallyDrop::take(&mut self.0) };
+        match storage.slice {
+            CudaStorageSlice::U8(s)
+            | CudaStorageSlice::F6E2M3(s)
+            | CudaStorageSlice::F6E3M2(s)
+            | CudaStorageSlice::F4(s)
+            | CudaStorageSlice::F8E8M0(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::U32(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::I16(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::I32(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::I64(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::BF16(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::F16(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::F32(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::F64(s) => {
+                s.leak();
+            }
+            CudaStorageSlice::F8E4M3(s) => {
+                s.leak();
+            }
+        }
+    }
+}
+
+/// Views `buffer` as a `CudaStorage` of `dtype`, covering the whole buffer.
+fn borrow_storage(device: &CudaDevice, buffer: &LazyCudaBuffer, dtype: DType) -> BorrowedStorage {
+    let stream = device.cuda_stream();
+    let (ptr, _guard) = buffer.0.device_ptr(&stream);
+    let len = buffer.len_bytes() / dtype.size_in_bytes();
+    // SAFETY: `ptr` points to at least `len` elements of `dtype`, and the alias is leaked
+    // rather than freed when dropped.
+    let slice = unsafe {
+        match dtype {
+            DType::U8 => CudaStorageSlice::U8(stream.upgrade_device_ptr(ptr, len)),
+            DType::U32 => CudaStorageSlice::U32(stream.upgrade_device_ptr(ptr, len)),
+            DType::I16 => CudaStorageSlice::I16(stream.upgrade_device_ptr(ptr, len)),
+            DType::I32 => CudaStorageSlice::I32(stream.upgrade_device_ptr(ptr, len)),
+            DType::I64 => CudaStorageSlice::I64(stream.upgrade_device_ptr(ptr, len)),
+            DType::BF16 => CudaStorageSlice::BF16(stream.upgrade_device_ptr(ptr, len)),
+            DType::F16 => CudaStorageSlice::F16(stream.upgrade_device_ptr(ptr, len)),
+            DType::F32 => CudaStorageSlice::F32(stream.upgrade_device_ptr(ptr, len)),
+            DType::F64 => CudaStorageSlice::F64(stream.upgrade_device_ptr(ptr, len)),
+            DType::F8E4M3 => CudaStorageSlice::F8E4M3(stream.upgrade_device_ptr(ptr, len)),
+            DType::F6E2M3 => CudaStorageSlice::F6E2M3(stream.upgrade_device_ptr(ptr, len)),
+            DType::F6E3M2 => CudaStorageSlice::F6E3M2(stream.upgrade_device_ptr(ptr, len)),
+            DType::F4 => CudaStorageSlice::F4(stream.upgrade_device_ptr(ptr, len)),
+            DType::F8E8M0 => CudaStorageSlice::F8E8M0(stream.upgrade_device_ptr(ptr, len)),
+        }
+    };
+    BorrowedStorage(ManuallyDrop::new(CudaStorage {
+        slice,
+        device: device.clone(),
+    }))
+}
+
+fn slice_ptr_and_bytes(slice: &CudaStorageSlice, device: &CudaDevice) -> (u64, usize) {
+    let stream = device.cuda_stream();
+    macro_rules! ptr {
+        ($s:expr) => {{
+            let (ptr, _guard) = $s.device_ptr(&stream);
+            (ptr, $s.num_bytes())
+        }};
+    }
+    match slice {
+        CudaStorageSlice::U8(s)
+        | CudaStorageSlice::F6E2M3(s)
+        | CudaStorageSlice::F6E3M2(s)
+        | CudaStorageSlice::F4(s)
+        | CudaStorageSlice::F8E8M0(s) => ptr!(s),
+        CudaStorageSlice::U32(s) => ptr!(s),
+        CudaStorageSlice::I16(s) => ptr!(s),
+        CudaStorageSlice::I32(s) => ptr!(s),
+        CudaStorageSlice::I64(s) => ptr!(s),
+        CudaStorageSlice::BF16(s) => ptr!(s),
+        CudaStorageSlice::F16(s) => ptr!(s),
+        CudaStorageSlice::F32(s) => ptr!(s),
+        CudaStorageSlice::F64(s) => ptr!(s),
+        CudaStorageSlice::F8E4M3(s) => ptr!(s),
+    }
+}
+
+/// Copies the contents of an eagerly computed `src` into the planned `dst` buffer.
+// TODO: Have kernels write into `dst` directly instead.
+fn copy_into(device: &CudaDevice, src: &CudaStorage, dst: &LazyCudaBuffer) -> Result<()> {
+    let (src_ptr, src_bytes) = slice_ptr_and_bytes(&src.slice, device);
+    if src_bytes > dst.len_bytes() {
+        crate::bail!(
+            "lazy cuda: result of {src_bytes} bytes does not fit buffer of {} bytes",
+            dst.len_bytes()
+        )
+    }
+    if src_bytes == 0 {
+        return Ok(());
+    }
+    let stream = device.cuda_stream();
+    let (dst_ptr, _guard) = dst.0.device_ptr(&stream);
+    // SAFETY: both ranges are valid for `src_bytes` and do not overlap, as `src` is a
+    // fresh allocation.
+    unsafe {
+        cudarc::driver::result::memcpy_dtod_async(dst_ptr, src_ptr, src_bytes, stream.cu_stream())
+    }
+    .w()
+}
+
+type ResolvedBufferMap = HashMap<BufferId, (LazyCudaBuffer, Weak<LazyStorage>)>;
+
+/// CUDA device used to execute lazy graphs.
+#[derive(Clone, Debug)]
+pub struct LazyCudaDevice {
+    device: CudaDevice,
+    /// Resolved node buffer cache; entries are evicted when the owning tensor is dropped.
+    resolved: Arc<Mutex<ResolvedBufferMap>>,
+    /// Allocation plan cache; reused across runs with identical graph structure.
+    plan_cache: Arc<Mutex<Option<CachedPlan>>>,
+}
+
+impl LazyCudaDevice {
+    pub fn new(device: CudaDevice) -> Self {
+        Self {
+            device,
+            resolved: Arc::new(Mutex::new(HashMap::new())),
+            plan_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn device(&self) -> &CudaDevice {
+        &self.device
+    }
+
+    fn allocate_buffer(&self, size_in_bytes: usize) -> Result<LazyCudaBuffer> {
+        // cuMemAlloc rejects zero sized allocations.
+        // SAFETY: every buffer is written by its producer before it is read.
+        let slice = unsafe { self.device.alloc::<u8>(size_in_bytes.max(1))? };
+        Ok(LazyCudaBuffer(Arc::new(slice)))
+    }
+
+    /// Views a buffer as a `CudaStorage` of `dtype`.
+    pub fn borrow(&self, buffer: &LazyCudaBuffer, dtype: DType) -> BorrowedStorage {
+        borrow_storage(&self.device, buffer, dtype)
+    }
+
+    fn eval_const(
+        &self,
+        allocator: &LazyCudaAllocator,
+        s: &Arc<dyn crate::tensor_source::TensorSource>,
+        buffer_id: &BufferId,
+    ) -> Result<()> {
+        let dst = allocator.get(buffer_id)?;
+        let src_bytes = s.data_u8();
+        let mut dst = self.borrow(dst, DType::U8);
+        let CudaStorageSlice::U8(dst) = &mut dst.slice else {
+            unreachable!()
+        };
+        let mut dst = dst.slice_mut(..src_bytes.len());
+        self.device.memcpy_htod::<u8, [u8], _>(src_bytes, &mut dst)
+    }
+
+    /// Writes the eagerly computed `out` into the buffer of `current`.
+    fn store(
+        &self,
+        allocator: &LazyCudaAllocator,
+        current: &LazyStorage,
+        out: &CudaStorage,
+    ) -> Result<()> {
+        let dst = allocator.get(current.buffer_id())?;
+        copy_into(&self.device, out, dst)
+    }
+
+    fn src(&self, allocator: &LazyCudaAllocator, node: &LazyStorage) -> Result<BorrowedStorage> {
+        let buffer = allocator.get(node.buffer_id())?;
+        Ok(self.borrow(buffer, node.dtype()))
+    }
+}
+
+thread_local! {
+    static LAZY_CUDA_DEVICES: std::cell::RefCell<HashMap<usize, LazyCudaDevice>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Per-thread `LazyCudaDevice` used when materialising lazy tensors.
+pub fn get_lazy_cuda_device(ordinal: usize) -> Result<LazyCudaDevice> {
+    LAZY_CUDA_DEVICES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(device) = cache.get(&ordinal) {
+            return Ok(device.clone());
+        }
+        let device = LazyCudaDevice::new(CudaDevice::new(ordinal)?);
+        cache.insert(ordinal, device.clone());
+        Ok(device)
+    })
+}
+
+/// Executes `storage` on its CUDA device and copies the full result buffer to the host.
+pub fn to_cpu_storage(storage: &LazyStorage) -> Result<CpuStorage> {
+    let device = get_lazy_cuda_device(storage.device().ordinal())?;
+    let buffer = storage.execute(device.clone())?;
+    let result = device.borrow(&buffer, storage.dtype());
+    result.to_cpu_storage()
+}
+
+#[derive(Clone, Debug)]
+pub struct LazyCudaAllocator {
+    device: LazyCudaDevice,
+    buffer_map: HashMap<BufferId, LazyCudaBuffer>,
+    reusage: BTreeMap<BufferId, BufferId>,
+}
+
+impl LazyCudaAllocator {
+    fn new(device: LazyCudaDevice) -> Self {
+        Self {
+            device,
+            buffer_map: HashMap::new(),
+            reusage: BTreeMap::new(),
+        }
+    }
+
+    /// Resolve a buffer id through the reusage map to find the canonical allocated buffer.
+    fn resolve<'a>(&'a self, id: &'a BufferId) -> &'a BufferId {
+        self.reusage.get(id).unwrap_or(id)
+    }
+}
+
+impl LazyAllocator<LazyCudaBuffer> for LazyCudaAllocator {
+    fn initialize(&mut self, graph: &[&LazyStorage], pinned: &HashSet<BufferId>) -> Result<()> {
+        let MemoryPlan {
+            reusage,
+            allocations,
+        } = crate::lazy::greedy_by_size(graph, pinned)?;
+        self.reusage = reusage;
+
+        // Insert cached buffers for nodes already resolved in a previous pass.
+        // greedy_by_size skips these nodes, so they have no entry in `allocations`.
+        {
+            let resolved_map = self.device.resolved.lock().unwrap();
+            for node in graph {
+                if let Op::Resolved(buf_id) = node.op() {
+                    if let Some((buf, _)) = resolved_map.get(buf_id) {
+                        self.buffer_map.insert(*node.buffer_id(), buf.clone());
+                    }
+                }
+            }
+        }
+
+        for (buffer_id, (layout, dtype)) in allocations.into_iter() {
+            self.allocate(buffer_id, layout.shape(), dtype)?;
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, id: BufferId, buffer: LazyCudaBuffer) -> Result<()> {
+        self.buffer_map.insert(id, buffer);
+        Ok(())
+    }
+
+    fn allocate(&mut self, id: BufferId, shape: &Shape, dtype: DType) -> Result<&LazyCudaBuffer> {
+        let buffer = self
+            .device
+            .allocate_buffer(shape.elem_count() * dtype.size_in_bytes())?;
+        self.buffer_map.insert(id, buffer);
+        self.get(&id)
+    }
+
+    fn get(&self, id: &BufferId) -> Result<&LazyCudaBuffer> {
+        let canonical = self.resolve(id);
+        self.buffer_map
+            .get(canonical)
+            .ok_or_else(|| BufferNotFound(*canonical).into())
+    }
+
+    fn get_or_allocate(
+        &mut self,
+        id: BufferId,
+        shape: &Shape,
+        dtype: DType,
+    ) -> Result<&LazyCudaBuffer> {
+        let size = shape.elem_count() * dtype.size_in_bytes();
+        let buffer = match self.buffer_map.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(self.device.allocate_buffer(size)?),
+        };
+        Ok(buffer)
+    }
+}
+
+type CudaCustomFn = dyn LazyCustomFn<LazyCudaBuffer>;
+
+// Per-thread custom-op handler, matching the per-thread lazy devices.
+thread_local! {
+    static CUSTOM_OP_HANDLER: std::cell::RefCell<HashMap<String, Box<CudaCustomFn>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[derive(Clone)]
+struct InlineCustomOp {
+    op: CustomOp,
+    device: LazyCudaDevice,
+}
+
+impl std::fmt::Debug for InlineCustomOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InlineCustomOp({:?})", self.op)
+    }
+}
+
+impl LazyCustomFn<LazyCudaBuffer> for InlineCustomOp {
+    fn call(
+        &self,
+        input: &[(&LazyCudaBuffer, &Layout, DType)],
+        dst: &LazyCudaBuffer,
+    ) -> Result<()> {
+        let args: Vec<_> = input
+            .iter()
+            .map(|(b, l, d)| (self.device.borrow(b, *d), *l))
+            .collect();
+        let (out, _shape) = match (&self.op, args.as_slice()) {
+            (CustomOp::One(op), [(a, a_l)]) => op.cuda_fwd(a, a_l)?,
+            (CustomOp::Two(op), [(a, a_l), (b, b_l)]) => op.cuda_fwd(a, a_l, b, b_l)?,
+            (CustomOp::Three(op), [(a, a_l), (b, b_l), (c, c_l)]) => {
+                op.cuda_fwd(a, a_l, b, b_l, c, c_l)?
+            }
+            (op, args) => crate::bail!("{op:?} called with {} arguments", args.len()),
+        };
+        copy_into(self.device.device(), &out, dst)
+    }
+}
+
+fn install_custom_ops(custom_ops: HashMap<String, CustomOp>, device: &LazyCudaDevice) {
+    CUSTOM_OP_HANDLER.with(|h| {
+        let mut h = h.borrow_mut();
+        for (name, op) in custom_ops.into_iter() {
+            let device = device.clone();
+            h.insert(name, Box::new(InlineCustomOp { op, device }));
+        }
+    });
+}
+
+impl LazyBackend for LazyCudaDevice {
+    type BufferType = LazyCudaBuffer;
+    type AllocatorType = LazyCudaAllocator;
+
+    fn run(&self, lazy_storage: LazyStorage) -> Result<LazyCudaBuffer> {
+        let mut allocator = self.allocator();
+
+        install_custom_ops(lazy_storage.custom_ops(), self);
+
+        self.optimize(&lazy_storage);
+        let graph = lazy_storage.execution_order();
+        let last_pos = graph.len().saturating_sub(1);
+
+        // Get graph key for cache lookup
+        let key = Self::graph_key(&graph);
+
+        let cached_plan = {
+            // Get cached plan only if key matches
+            let plan_guard = self.plan_cache.lock().unwrap();
+            plan_guard.as_ref().filter(|p| p.key == key).cloned()
+        };
+        let used_cache = if let Some(plan) = cached_plan {
+            // Pass 1: for each canonical position, compute the maximum byte size
+            // needed across itself and all alias positions that share its buffer.
+            let mut canonical_max_bytes: HashMap<usize, usize> = HashMap::new();
+            for (pos, node) in graph.iter().enumerate() {
+                if let Some(can_pos) = plan.canonical_posisitons[pos] {
+                    let needed =
+                        node.producer_layout().shape().elem_count() * node.dtype().size_in_bytes();
+                    let entry = canonical_max_bytes.entry(can_pos).or_insert(0);
+                    if needed > *entry {
+                        *entry = needed;
+                    }
+                }
+            }
+
+            // Pass 2: allocate a fresh buffer for each canonical position and
+            // share it with alias positions that point to the same canonical.
+            let mut canonical_bufs: HashMap<usize, LazyCudaBuffer> = HashMap::new();
+            for (pos, node) in graph.iter().enumerate() {
+                let Some(cp) = plan.canonical_posisitons[pos] else {
+                    continue; // Const / Resolved / output — handled below
+                };
+                if let Entry::Vacant(e) = canonical_bufs.entry(cp) {
+                    e.insert(self.allocate_buffer(canonical_max_bytes[&cp])?);
+                }
+                let buf = canonical_bufs[&cp].clone();
+                allocator.buffer_map.insert(*node.buffer_id(), buf);
+            }
+
+            {
+                // Refresh Resolved nodes (KV-cache tensors etc.) from the resolved map.
+                let resolved_map = self.resolved.lock().unwrap();
+                for node in &graph {
+                    if let Op::Resolved(buf_id) = node.op() {
+                        if let Some((buf, _)) = resolved_map.get(buf_id) {
+                            allocator.buffer_map.insert(*node.buffer_id(), buf.clone());
+                        }
+                    }
+                }
+            }
+
+            // Allocate a fresh output buffer unless the output is already Resolved
+            // (i.e. this graph has been executed before and its result is cached).
+            let output_node = graph.last().unwrap();
+            if !output_node.op().resolved() {
+                let out_size = output_node.producer_layout().shape().elem_count()
+                    * output_node.dtype().size_in_bytes();
+                let out_buf = self.allocate_buffer(out_size)?;
+                allocator
+                    .buffer_map
+                    .insert(*output_node.buffer_id(), out_buf);
+            }
+            true
+        } else {
+            false
+        };
+
+        let pinned = Self::get_pinned_buffers(&graph);
+        if !used_cache {
+            allocator.initialize(&graph, &pinned)?;
+        }
+
+        let result_node = graph.last().unwrap();
+        for node in &graph {
+            if let Err(e) = self.eval(node, &mut allocator) {
+                eprintln!("{}", crate::lazy::graph_to_dot(node));
+                Err(e)?
+            }
+        }
+
+        self.device.synchronize()?;
+
+        // Build the aliasing plan for future fast-path runs. Must happen before
+        // node.resolve(), which drops the old Op and may invalidate `graph` refs.
+        if !used_cache {
+            let buf_id_to_pos: HashMap<BufferId, usize> = graph
+                .iter()
+                .enumerate()
+                .map(|(pos, node)| (*node.buffer_id(), pos))
+                .collect();
+
+            let mut canonical_positions = vec![None; graph.len()];
+            for (pos, node) in graph.iter().enumerate() {
+                if pos == last_pos {
+                    continue; // output handled per-run
+                }
+                if !matches!(node.op(), Op::Resolved(_)) {
+                    let canonical_id = allocator.resolve(node.buffer_id());
+                    if let Some(&cp) = buf_id_to_pos.get(canonical_id) {
+                        canonical_positions[pos] = Some(cp);
+                    }
+                }
+            }
+            *self.plan_cache.lock().unwrap() = Some(CachedPlan {
+                key,
+                canonical_posisitons: canonical_positions,
+            });
+        }
+
+        // Preserve externally-held buffers. node.resolve() drops the old Op,
+        // so no graph references may be accessed after this point.
+        let buffer = allocator.get(result_node.buffer_id())?.clone();
+        {
+            let mut resolved_map = self.resolved.lock().unwrap();
+            for node in &graph {
+                if !pinned.contains(node.buffer_id()) || matches!(node.op(), Op::Resolved(_)) {
+                    continue;
+                }
+                if let Ok(buf) = allocator.get(node.buffer_id()) {
+                    let weak = node
+                        .self_weak()
+                        .expect("set_self_arc not called before run()");
+                    resolved_map.insert(*node.buffer_id(), (buf.clone(), weak));
+                    node.resolve();
+                }
+            }
+            resolved_map.retain(|_, (_, weak)| weak.upgrade().is_some());
+        }
+
+        Ok(buffer)
+    }
+
+    fn eval(&self, current: &LazyStorage, allocator: &mut LazyCudaAllocator) -> Result<()> {
+        use crate::lazy::Op::*;
+
+        let out = match current.op() {
+            Resolved(_) | Sink(_) | Output(_) => None,
+            Const(s) => {
+                self.eval_const(allocator, s, current.buffer_id())?;
+                None
+            }
+            Affine(a) => {
+                let src = self.src(allocator, &a.src)?;
+                Some(src.affine(current.producer_layout(), a.mul, a.add)?)
+            }
+            ToDType(op) => {
+                let src = op.srcs()[0];
+                if src.dtype() == op.dtype {
+                    // No-op cast left behind by `elide_redundant_casts_pass`.
+                    let src_buffer = allocator.get(src.buffer_id())?;
+                    let dst = allocator.get(current.buffer_id())?;
+                    if src_buffer != dst {
+                        let src = self.borrow(src_buffer, src.dtype());
+                        copy_into(&self.device, &src, dst)?;
+                    }
+                    None
+                } else {
+                    let src_storage = self.src(allocator, src)?;
+                    Some(src_storage.to_dtype(current.producer_layout(), op.dtype)?)
+                }
+            }
+            Unary(op) => {
+                let src = op.srcs()[0];
+                let src_storage = self.src(allocator, src)?;
+                let slice =
+                    UnaryKernel(op.op()).map(&src_storage.slice, &self.device, src.layout())?;
+                Some(CudaStorage {
+                    slice,
+                    device: self.device.clone(),
+                })
+            }
+            Binary(op) => {
+                let srcs = op.srcs();
+                let lhs = self.src(allocator, srcs[0])?;
+                let rhs = self.src(allocator, srcs[1])?;
+                let slice = BinaryKernel(op.op()).map(
+                    &lhs.slice,
+                    op.lhs_l(),
+                    &rhs.slice,
+                    op.rhs_l(),
+                    &self.device,
+                )?;
+                Some(CudaStorage {
+                    slice,
+                    device: self.device.clone(),
+                })
+            }
+            Reduce(reduce) => {
+                // The reduction layout holds the kept dims followed by the reduced ones.
+                let layout = reduce.reduction_layout();
+                let rank = layout.dims().len();
+                let reduce_dims: Vec<usize> = (rank - reduce.dims().len()..rank).collect();
+                let src = self.src(allocator, reduce.src())?;
+                Some(src.reduce_op(*reduce.op(), layout, &reduce_dims)?)
+            }
+            WhereCond(wc) => {
+                let srcs = wc.srcs();
+                let src = self.src(allocator, srcs[0])?;
+                let t = self.src(allocator, srcs[1])?;
+                let f = self.src(allocator, srcs[2])?;
+                Some(src.where_cond(wc.src_l(), &t, wc.t_l(), &f, wc.f_l())?)
+            }
+            IndexSelect(is) => {
+                let srcs = is.srcs();
+                let src = self.src(allocator, srcs[0])?;
+                let ids = self.src(allocator, srcs[1])?;
+                Some(src.index_select(&ids, is.src_l(), is.ids_l(), is.dim())?)
+            }
+            Matmul(op) => {
+                let srcs = op.srcs();
+                let lhs = self.src(allocator, srcs[0])?;
+                let rhs = self.src(allocator, srcs[1])?;
+                Some(lhs.matmul(&rhs, op.dims(), op.lhs_l(), op.rhs_l())?)
+            }
+            CopyStridedSrc(copy_strided_src) => {
+                let mut dst = self.src(allocator, current)?;
+                for copy in copy_strided_src.copies() {
+                    let src = self.src(allocator, &copy.src)?;
+                    src.copy_strided_src(&mut dst, copy.dst_offset, copy.src.layout())?;
+                }
+                None
+            }
+            Copy2D(op) => {
+                let mut dst = self.src(allocator, current)?;
+                for copy in op.copies() {
+                    let src = self.src(allocator, copy.src())?;
+                    src.copy2d(
+                        &mut dst,
+                        copy.d1(),
+                        copy.d2(),
+                        copy.src_s(),
+                        copy.dst_s(),
+                        copy.src_o(),
+                        copy.dst_o(),
+                    )?;
+                }
+                None
+            }
+            ConstSet(scalar) => {
+                let mut dst = self.src(allocator, current)?;
+                dst.const_set(*scalar, current.producer_layout())?;
+                None
+            }
+            CustomOp(custom_op) => {
+                let args: Vec<_> = custom_op
+                    .args()
+                    .iter()
+                    .map(|(storage, layout)| {
+                        let buffer = allocator.get(storage.buffer_id())?;
+                        Ok((buffer, layout, storage.dtype()))
+                    })
+                    .collect::<Result<_>>()?;
+                let dst = allocator.get(current.buffer_id())?;
+                let Some(specialized_op) = self.get_specialized_op(custom_op.op()) else {
+                    crate::bail!("no cuda implementation for custom op {}", custom_op.name())
+                };
+                specialized_op.call(&args, dst)?;
+                None
+            }
+            op => crate::bail!("lazy cuda: {op} is not supported"),
+        };
+        if let Some(out) = out {
+            self.store(allocator, current, &out)?;
+        }
+        Ok(())
+    }
+
+    fn allocator(&self) -> LazyCudaAllocator {
+        LazyCudaAllocator::new(self.clone())
+    }
+
+    fn get_specialized_op(&self, op: &dyn LazyCustomOp) -> Option<Box<CudaCustomFn>> {
+        CUSTOM_OP_HANDLER.with(|h| h.borrow().get(op.name()).cloned())
+    }
+
+    fn install_custom_op(
+        &mut self,
+        op: &dyn LazyCustomOp,
+        func: Box<CudaCustomFn>,
+    ) -> Option<&CudaCustomFn> {
+        CUSTOM_OP_HANDLER.with(|h| h.borrow_mut().insert(op.name().to_string(), func));
+        None
+    }
+
+    fn inner_precision(op: &Op) -> Option<DType> {
+        match op {
+            Op::Reduce(_) | Op::Matmul(_) => Some(DType::F32),
+            _ => None,
+        }
+    }
+}

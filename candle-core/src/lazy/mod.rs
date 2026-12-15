@@ -1493,6 +1493,25 @@ mod tests {
     use crate::backend::BackendDevice;
     use crate::{lazy::LazyDevice, DType, Device, Result, Shape, Tensor, D};
 
+    /// Transcendental ops differ between backends by a few ulps.
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (a - e).abs() <= 1e-6 * e.abs(),
+                "{actual:?} != {expected:?}"
+            );
+        }
+    }
+
+    /// Eager device the lazy results are compared against.
+    fn reference_device() -> Result<Device> {
+        #[cfg(feature = "metal")]
+        return Device::new_metal(0);
+        #[cfg(not(feature = "metal"))]
+        Device::new_cuda(0)
+    }
+
     fn run_cmp<F>(mut f: F, devices: &[&Device]) -> Result<()>
     where
         F: FnMut(&Device) -> Result<Tensor>,
@@ -1541,13 +1560,32 @@ mod tests {
     }
 
     #[test]
+    fn lazy_cached_plan() -> Result<()> {
+        // Same graph structure with growing shapes, so later runs reuse the cached plan.
+        for len in [4, 6, 9] {
+            let step = |device: &Device| {
+                let x: Vec<f32> = (0..len).map(|i| i as f32 * 0.5).collect();
+                let x = Tensor::from_slice(&x, len, device)?;
+                let y = (x.exp()? * 2.0)?;
+                let z = y.sqrt()?.affine(0.5, 1.0)?;
+                z.sum_keepdim(0)?.broadcast_add(&y)
+            };
+            run_cmp(
+                step,
+                &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lazy_unary() -> Result<()> {
         let unary = |device: &Device| {
             let t1 = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], Shape::from(4), device)?;
             let t1 = t1.sqrt()?.exp()?;
-            assert_eq!(
-                t1.to_vec1::<f32>()?,
-                &[2.718282, 4.1132507, 5.6522336, 7.389056]
+            assert_close(
+                &t1.to_vec1::<f32>()?,
+                &[2.718282, 4.1132507, 5.6522336, 7.389056],
             );
 
             let t2 = Tensor::from_slice(&[5.0f32, 6.0, 7.0, 8.0], Shape::from(4), device)?;
@@ -1563,7 +1601,7 @@ mod tests {
 
         run_cmp(
             unary,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1594,7 +1632,7 @@ mod tests {
 
         run_cmp(
             concat,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1611,7 +1649,7 @@ mod tests {
 
         run_cmp(
             binary,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1633,7 +1671,7 @@ mod tests {
 
         run_cmp(
             matmul,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1667,7 +1705,7 @@ mod tests {
 
         run_cmp(
             where_cond,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1692,7 +1730,7 @@ mod tests {
 
         run_cmp(
             reduce,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1718,8 +1756,8 @@ mod tests {
             );
             let t4 = t3.exp()?;
 
-            assert_eq!(
-                t4.to_vec1::<f32>()?,
+            assert_close(
+                &t4.to_vec1::<f32>()?,
                 &[
                     0.0001584613,
                     0.00043074263,
@@ -1728,15 +1766,15 @@ mod tests {
                     0.008651696,
                     0.02351775,
                     0.06392787,
-                    0.17377394
-                ]
+                    0.17377394,
+                ],
             );
             let t5 = t4.sum_keepdim(D::Minus1)?;
-            assert_eq!(t5.to_vec1::<f32>()?, &[0.27481413]);
+            assert_close(&t5.to_vec1::<f32>()?, &[0.27481413]);
             let result = t4.broadcast_div(&t5)?;
 
-            assert_eq!(
-                result.to_vec1::<f32>()?,
+            assert_close(
+                &result.to_vec1::<f32>()?,
                 &[
                     0.00057661266,
                     0.0015673962,
@@ -1745,15 +1783,15 @@ mod tests {
                     0.031481992,
                     0.08557693,
                     0.23262219,
-                    0.6323326
-                ]
+                    0.6323326,
+                ],
             );
             Ok(result)
         };
 
         run_cmp(
             softmax,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1790,7 +1828,7 @@ mod tests {
 
         run_cmp(
             rmsnorm,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1807,7 +1845,7 @@ mod tests {
 
         run_cmp(
             dtype,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1824,7 +1862,7 @@ mod tests {
 
         run_cmp(
             index_select,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
 
         Ok(())
@@ -1853,7 +1891,7 @@ mod tests {
 
         run_cmp(
             reshape_matmul,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
         Ok(())
     }
@@ -1874,7 +1912,7 @@ mod tests {
 
         run_cmp(
             bf16_matmul,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
         Ok(())
     }
@@ -1890,7 +1928,7 @@ mod tests {
 
         run_cmp(
             narrow_unary,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
         Ok(())
     }
@@ -1914,7 +1952,7 @@ mod tests {
 
         run_cmp(
             narrow_broadcast_mul,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
         Ok(())
     }
@@ -1961,7 +1999,7 @@ mod tests {
 
         run_cmp(
             rope_like,
-            &[&Device::Lazy(LazyDevice::new(0)?), &Device::new_metal(0)?],
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
         )?;
         Ok(())
     }

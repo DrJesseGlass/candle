@@ -97,6 +97,10 @@ impl Reduce {
         &self.reduce_op
     }
 
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+
     pub fn reduction_layout(&self) -> &Layout {
         &self.reduction_layout
     }

@@ -683,11 +683,16 @@ impl Tensor {
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Lazy(storage) => {
-                #[cfg(not(feature = "metal"))]
+                #[cfg(not(any(feature = "metal", feature = "cuda")))]
                 todo!(
-                    "Lazy only implemented for metal for now. Last op: {:?}",
+                    "Lazy only implemented for metal and cuda for now. Last op: {:?}",
                     storage.op()
                 );
+
+                #[cfg(all(feature = "cuda", not(feature = "metal")))]
+                {
+                    from_cpu_storage(&crate::cuda_backend::lazy::to_cpu_storage(storage)?)
+                }
 
                 #[cfg(feature = "metal")]
                 {
@@ -1988,11 +1993,16 @@ impl Tensor {
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Lazy(storage) => {
-                #[cfg(not(feature = "metal"))]
+                #[cfg(not(any(feature = "metal", feature = "cuda")))]
                 todo!(
-                    "Lazy only implemented for metal for now. Last op: {:?}",
+                    "Lazy only implemented for metal and cuda for now. Last op: {:?}",
                     storage.op()
                 );
+
+                #[cfg(all(feature = "cuda", not(feature = "metal")))]
+                {
+                    from_cpu_storage(&crate::cuda_backend::lazy::to_cpu_storage(storage)?)
+                }
 
                 #[cfg(feature = "metal")]
                 {
@@ -2047,11 +2057,16 @@ impl Tensor {
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Lazy(storage) => {
-                #[cfg(not(feature = "metal"))]
+                #[cfg(not(any(feature = "metal", feature = "cuda")))]
                 todo!(
-                    "Lazy only implemented for metal for now. Last op: {:?}",
+                    "Lazy only implemented for metal and cuda for now. Last op: {:?}",
                     storage.op()
                 );
+
+                #[cfg(all(feature = "cuda", not(feature = "metal")))]
+                {
+                    from_cpu_storage(&crate::cuda_backend::lazy::to_cpu_storage(storage)?)
+                }
 
                 #[cfg(feature = "metal")]
                 {
