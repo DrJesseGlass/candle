@@ -415,6 +415,27 @@ impl Map1Into for UnaryKernel {
     }
 }
 
+/// Copies `slice` into a new host vector.
+///
+/// The destination pages are written once from the CPU before the copy. On systems where the
+/// GPU addresses pageable host memory directly (Grace Blackwell), a device-to-host copy into
+/// pages the CPU has never touched faults them in one at a time and takes milliseconds for a
+/// few hundred kilobytes; touched pages copy at full speed.
+fn clone_dtoh<T: DeviceRepr>(slice: &CudaSlice<T>) -> Result<Vec<T>> {
+    let len = slice.len();
+    let mut out: Vec<T> = Vec::with_capacity(len);
+    let bytes = len * std::mem::size_of::<T>();
+    let ptr = out.as_mut_ptr() as *mut u8;
+    for offset in (0..bytes).step_by(4096) {
+        // SAFETY: `offset` is within the capacity, and the byte is overwritten by the copy.
+        unsafe { std::ptr::write_volatile(ptr.add(offset), 0) };
+    }
+    // SAFETY: `T` is plain data and every element is written by the copy before it is read.
+    unsafe { out.set_len(len) };
+    slice.stream().memcpy_dtoh(slice, &mut out[..]).w()?;
+    Ok(out)
+}
+
 fn slice_ptr<T: DeviceRepr>(v: &CudaSlice<T>, lo: usize) -> (u64, cudarc::driver::SyncOnDrop<'_>) {
     let (_, guard) = v.device_ptr(v.stream());
     let (ptr, _) = v.slice(lo..).device_ptr(v.stream());
@@ -1755,43 +1776,43 @@ impl BackendStorage for CudaStorage {
     fn to_cpu_storage(&self) -> Result<CpuStorage> {
         match &self.slice {
             CudaStorageSlice::U8(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::U8(cpu_storage))
             }
             CudaStorageSlice::U32(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::U32(cpu_storage))
             }
             CudaStorageSlice::I16(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::I16(cpu_storage))
             }
             CudaStorageSlice::I32(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::I32(cpu_storage))
             }
             CudaStorageSlice::I64(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::I64(cpu_storage))
             }
             CudaStorageSlice::BF16(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::BF16(cpu_storage))
             }
             CudaStorageSlice::F16(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::F16(cpu_storage))
             }
             CudaStorageSlice::F32(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::F32(cpu_storage))
             }
             CudaStorageSlice::F64(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::F64(cpu_storage))
             }
             CudaStorageSlice::F8E4M3(slice) => {
-                let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = clone_dtoh(slice)?;
                 Ok(CpuStorage::F8E4M3(cpu_storage))
             }
             CudaStorageSlice::F4(_)
