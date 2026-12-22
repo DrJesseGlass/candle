@@ -275,7 +275,7 @@ impl Device {
             Self::Cpu => CpuDevice.set_seed(seed),
             Self::Cuda(c) => c.set_seed(seed),
             Self::Metal(m) => m.set_seed(seed),
-            Self::Lazy(_) => todo!(),
+            Self::Lazy(l) => l.set_seed(seed),
         }
     }
 
@@ -284,7 +284,7 @@ impl Device {
             Self::Cpu => CpuDevice.get_current_seed(),
             Self::Cuda(c) => c.get_current_seed(),
             Self::Metal(m) => m.get_current_seed(),
-            Self::Lazy(_) => todo!(),
+            Self::Lazy(l) => l.get_current_seed(),
         }
     }
 
@@ -377,7 +377,10 @@ impl Device {
                 let storage = device.rand_uniform(shape, dtype, lo, up)?;
                 Ok(Storage::Metal(storage))
             }
-            Device::Lazy(_) => todo!(),
+            Device::Lazy(device) => {
+                let storage = device.rand_uniform(shape, dtype, lo, up)?;
+                Ok(Storage::Lazy(Arc::new(storage)))
+            }
         }
     }
 
@@ -416,7 +419,10 @@ impl Device {
                 let storage = device.rand_normal(shape, dtype, mean, std)?;
                 Ok(Storage::Metal(storage))
             }
-            Device::Lazy(_) => todo!(),
+            Device::Lazy(device) => {
+                let storage = device.rand_normal(shape, dtype, mean, std)?;
+                Ok(Storage::Lazy(Arc::new(storage)))
+            }
         }
     }
 

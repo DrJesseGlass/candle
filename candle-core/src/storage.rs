@@ -544,7 +544,10 @@ impl Storage {
                 let s = inp.conv2d(l, kernel, kernel_l, params)?;
                 Ok(Self::Metal(s))
             }
-            (Self::Lazy(_), Self::Lazy(_)) => todo!(),
+            (Self::Lazy(inp), Self::Lazy(kernel)) => {
+                let s = inp.conv2d(l, kernel, kernel_l, params)?;
+                Ok(Self::Lazy(Arc::new(s)))
+            }
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
                 rhs: rhs.device().location(),
@@ -576,7 +579,10 @@ impl Storage {
                 let s = inp.conv_transpose2d(l, kernel, kernel_l, params)?;
                 Ok(Self::Metal(s))
             }
-            (Self::Lazy(_), Self::Lazy(_)) => todo!(),
+            (Self::Lazy(inp), Self::Lazy(kernel)) => {
+                let s = inp.conv_transpose2d(l, kernel, kernel_l, params)?;
+                Ok(Self::Lazy(Arc::new(s)))
+            }
             (lhs, rhs) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
                 rhs: rhs.device().location(),
@@ -605,7 +611,10 @@ impl Storage {
                 let storage = storage.avg_pool2d(layout, kernel_size, stride)?;
                 Ok(Self::Metal(storage))
             }
-            Self::Lazy(_) => todo!(),
+            Self::Lazy(storage) => {
+                let storage = storage.avg_pool2d(layout, kernel_size, stride)?;
+                Ok(Self::Lazy(Arc::new(storage)))
+            }
         }
     }
 
@@ -628,7 +637,10 @@ impl Storage {
                 let storage = storage.max_pool2d(layout, kernel_size, stride)?;
                 Ok(Self::Metal(storage))
             }
-            Self::Lazy(_) => todo!(),
+            Self::Lazy(storage) => {
+                let storage = storage.max_pool2d(layout, kernel_size, stride)?;
+                Ok(Self::Lazy(Arc::new(storage)))
+            }
         }
     }
 
@@ -646,7 +658,10 @@ impl Storage {
                 let storage = storage.upsample_nearest1d(layout, sz)?;
                 Ok(Self::Metal(storage))
             }
-            Self::Lazy(_) => todo!(),
+            Self::Lazy(storage) => {
+                let storage = storage.upsample_nearest1d(layout, sz)?;
+                Ok(Self::Lazy(Arc::new(storage)))
+            }
         }
     }
 
@@ -664,7 +679,10 @@ impl Storage {
                 let storage = storage.upsample_nearest2d(layout, h, w)?;
                 Ok(Self::Metal(storage))
             }
-            Self::Lazy(_) => todo!(),
+            Self::Lazy(storage) => {
+                let storage = storage.upsample_nearest2d(layout, h, w)?;
+                Ok(Self::Lazy(Arc::new(storage)))
+            }
         }
     }
 
@@ -759,7 +777,10 @@ impl Storage {
                 let storage = s.gather(l, indexes, indexes_l, d)?;
                 Ok(Self::Metal(storage))
             }
-            (Self::Lazy(_), Self::Lazy(_)) => todo!(),
+            (Self::Lazy(s), Self::Lazy(indexes)) => {
+                let storage = s.gather(l, indexes, indexes_l, d)?;
+                Ok(Self::Lazy(Arc::new(storage)))
+            }
             _ => unreachable!(),
         }
     }
@@ -785,7 +806,9 @@ impl Storage {
             (Self::Metal(s), Self::Metal(indexes), Self::Metal(source)) => {
                 s.scatter_set(l, indexes, indexes_l, source, source_l, d)?;
             }
-            (Self::Lazy(_), Self::Lazy(_), Self::Lazy(_)) => todo!(),
+            (Self::Lazy(s), Self::Lazy(indexes), Self::Lazy(source)) => {
+                s.scatter_into(l, indexes, indexes_l, source, source_l, d, false);
+            }
             _ => unreachable!(),
         }
         Ok(())
@@ -812,7 +835,9 @@ impl Storage {
             (Self::Metal(s), Self::Metal(indexes), Self::Metal(source)) => {
                 s.scatter_add_set(l, indexes, indexes_l, source, source_l, d)?;
             }
-            (Self::Lazy(_), Self::Lazy(_), Self::Lazy(_)) => todo!(),
+            (Self::Lazy(s), Self::Lazy(indexes), Self::Lazy(source)) => {
+                s.scatter_into(l, indexes, indexes_l, source, source_l, d, true);
+            }
             _ => unreachable!(),
         }
         Ok(())
@@ -842,7 +867,10 @@ impl Storage {
                 let storage = s.index_add(l, indexes, indexes_l, source, source_l, d)?;
                 Ok(Self::Metal(storage))
             }
-            (Self::Lazy(_), Self::Lazy(_), Self::Lazy(_)) => todo!(),
+            (Self::Lazy(s), Self::Lazy(indexes), Self::Lazy(source)) => {
+                let storage = s.index_add(l, indexes, indexes_l, source, source_l, d)?;
+                Ok(Self::Lazy(Arc::new(storage)))
+            }
             _ => unreachable!(),
         }
     }

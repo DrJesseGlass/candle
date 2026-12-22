@@ -7,7 +7,7 @@ use super::{
 };
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::lazy::custom::{CustomOp, LazyCustomFn, LazyCustomOp};
-use crate::lazy::ops::LazyOp;
+use crate::lazy::ops::{LazyOp, PoolOp, RandKind};
 use crate::lazy::{
     BufferId, CachedPlan, LazyAllocator, LazyBackend, LazyBuffer, LazyError::*, LazyStorage,
     MemoryPlan, Op,
@@ -616,6 +616,150 @@ impl LazyBackend for LazyCudaDevice {
             Affine(a) => {
                 let src = self.src(allocator, &a.src)?;
                 Some(src.affine(current.producer_layout(), a.mul, a.add)?)
+            }
+            Powf(op) => {
+                let src = self.src(allocator, op.src())?;
+                Some(src.powf(op.src().layout(), op.exp())?)
+            }
+            Elu(op) => {
+                let src = self.src(allocator, op.src())?;
+                Some(src.elu(op.src().layout(), op.alpha())?)
+            }
+            Cmp(op) => {
+                let srcs = op.srcs();
+                let lhs = self.src(allocator, srcs[0])?;
+                let rhs = self.src(allocator, srcs[1])?;
+                Some(lhs.cmp(op.op(), &rhs, op.lhs_l(), op.rhs_l())?)
+            }
+            Conv1D(op) => {
+                let src = self.src(allocator, op.src())?;
+                let kernel = self.src(allocator, op.kernel())?;
+                Some(src.conv1d(
+                    op.src().layout(),
+                    &kernel,
+                    op.kernel().layout(),
+                    op.params(),
+                )?)
+            }
+            ConvTranspose1D(op) => {
+                let src = self.src(allocator, op.src())?;
+                let kernel = self.src(allocator, op.kernel())?;
+                Some(src.conv_transpose1d(
+                    op.src().layout(),
+                    &kernel,
+                    op.kernel().layout(),
+                    op.params(),
+                )?)
+            }
+            Conv2D(op) => {
+                let src = self.src(allocator, op.src())?;
+                let kernel = self.src(allocator, op.kernel())?;
+                Some(src.conv2d(
+                    op.src().layout(),
+                    &kernel,
+                    op.kernel().layout(),
+                    op.params(),
+                )?)
+            }
+            ConvTranspose2D(op) => {
+                let src = self.src(allocator, op.src())?;
+                let kernel = self.src(allocator, op.kernel())?;
+                Some(src.conv_transpose2d(
+                    op.src().layout(),
+                    &kernel,
+                    op.kernel().layout(),
+                    op.params(),
+                )?)
+            }
+            Pool2D(op) => {
+                let src = self.src(allocator, op.src())?;
+                let l = op.src().layout();
+                Some(match op.op() {
+                    PoolOp::Avg => src.avg_pool2d(l, op.kernel_size(), op.stride())?,
+                    PoolOp::Max => src.max_pool2d(l, op.kernel_size(), op.stride())?,
+                })
+            }
+            UpsampleNearest1D(op) => {
+                let src = self.src(allocator, op.src())?;
+                Some(src.upsample_nearest1d(op.src().layout(), op.size())?)
+            }
+            UpsampleNearest2D(op) => {
+                let src = self.src(allocator, op.src())?;
+                Some(src.upsample_nearest2d(op.src().layout(), op.h(), op.w())?)
+            }
+            UpsampleBilinear2D(op) => {
+                let src = self.src(allocator, op.src())?;
+                Some(src.upsample_bilinear2d(
+                    op.src().layout(),
+                    op.h(),
+                    op.w(),
+                    op.align_corners(),
+                    op.scale_h(),
+                    op.scale_w(),
+                )?)
+            }
+            Gather(op) => {
+                let src = self.src(allocator, op.src())?;
+                let ids = self.src(allocator, op.ids())?;
+                Some(src.gather(op.src().layout(), &ids, op.ids().layout(), op.dim())?)
+            }
+            Scatter(op) => {
+                let mut dst = self.src(allocator, current)?;
+                if let Some(previous) = op.previous() {
+                    let previous_storage = self.src(allocator, previous)?;
+                    previous_storage.copy_strided_src(dst.as_mut(), 0, previous.layout())?;
+                }
+                let ids = self.src(allocator, op.ids())?;
+                let src = self.src(allocator, op.src())?;
+                let (ids_l, src_l) = (op.ids().layout(), op.src().layout());
+                if op.add() {
+                    dst.as_mut().scatter_add_set(
+                        op.layout(),
+                        &ids,
+                        ids_l,
+                        &src,
+                        src_l,
+                        op.dim(),
+                    )?;
+                } else {
+                    dst.as_mut()
+                        .scatter_set(op.layout(), &ids, ids_l, &src, src_l, op.dim())?;
+                }
+                None
+            }
+            IndexAdd(op) => {
+                let src = self.src(allocator, op.src())?;
+                let ids = self.src(allocator, op.ids())?;
+                let add = self.src(allocator, op.add())?;
+                Some(src.index_add(
+                    op.src().layout(),
+                    &ids,
+                    op.ids().layout(),
+                    &add,
+                    op.add().layout(),
+                    op.dim(),
+                )?)
+            }
+            Rand(op) => {
+                // curand only fills f32 and f64; half types are drawn in f32 and converted.
+                let dtype = op.dtype();
+                let draw_dtype = match dtype {
+                    DType::F16 | DType::BF16 => DType::F32,
+                    dtype => dtype,
+                };
+                let out = match op.kind() {
+                    RandKind::Uniform { lo, up } => {
+                        self.device.rand_uniform(op.shape(), draw_dtype, lo, up)?
+                    }
+                    RandKind::Normal { mean, std } => {
+                        self.device.rand_normal(op.shape(), draw_dtype, mean, std)?
+                    }
+                };
+                Some(if draw_dtype == dtype {
+                    out
+                } else {
+                    out.to_dtype(&Layout::contiguous(op.shape()), dtype)?
+                })
             }
             ToDType(op) => {
                 let src = op.srcs()[0];

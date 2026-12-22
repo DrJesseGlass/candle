@@ -6,8 +6,10 @@ pub mod ops;
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::lazy::custom::{CustomOp, LazyCustomFn, LazyCustomOp};
 use crate::lazy::ops::{
-    Affine, Binary, Cmp, Copy2D, CopyStridedSrc, CustomOpContainer, Elu, IndexSelect, LazyOp,
-    Matmul, Output, Powf, Reduce, SingleCopy2D, Sink, ToDType, Unary, WhereCond,
+    Affine, Binary, Cmp, Conv, Conv1D, Conv2D, ConvTranspose1D, ConvTranspose2D, Copy2D,
+    CopyStridedSrc, CustomOpContainer, Elu, Gather, IndexAdd, IndexSelect, LazyOp, Matmul, Output,
+    Pool2D, PoolOp, Powf, Rand, RandKind, Reduce, Scatter, SingleCopy2D, Sink, ToDType, Unary,
+    UpsampleBilinear2D, UpsampleNearest1D, UpsampleNearest2D, WhereCond,
 };
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::tensor_source::TensorSource;
@@ -892,6 +894,18 @@ pub trait LazyBackend {
                 Op::Aggregate => 19,
                 Op::CustomOp(_) => 20,
                 Op::Output(_) => 21,
+                Op::Conv1D(_) => 22,
+                Op::ConvTranspose1D(_) => 23,
+                Op::Conv2D(_) => 24,
+                Op::ConvTranspose2D(_) => 25,
+                Op::Pool2D(_) => 26,
+                Op::UpsampleNearest1D(_) => 27,
+                Op::UpsampleNearest2D(_) => 28,
+                Op::UpsampleBilinear2D(_) => 29,
+                Op::Gather(_) => 30,
+                Op::Scatter(_) => 31,
+                Op::IndexAdd(_) => 32,
+                Op::Rand(_) => 33,
             };
             h ^= disc
                 .wrapping_mul(0x9e3779b97f4a7c15_u64)
@@ -943,21 +957,19 @@ pub enum Op {
     Unary(Unary),
     Binary(Binary),
     WhereCond(WhereCond),
-    /*
     Conv1D(Conv1D),
     ConvTranspose1D(ConvTranspose1D),
     Conv2D(Conv2D),
     ConvTranspose2D(ConvTranspose2D),
-    AvgPool2D(AvgPool2D),
-    MaxPool2D(MaxPool2D),
+    Pool2D(Pool2D),
     UpsampleNearest1D(UpsampleNearest1D),
     UpsampleNearest2D(UpsampleNearest2D),
+    UpsampleBilinear2D(UpsampleBilinear2D),
     Gather(Gather),
-    ScatterSet(usize),
-    ScatterAddSet(usize),
-    */
+    Scatter(Scatter),
     IndexSelect(IndexSelect),
-    //IndexAdd(usize),
+    IndexAdd(IndexAdd),
+    Rand(Rand),
     Matmul(Matmul),
     CopyStridedSrc(CopyStridedSrc),
     Copy2D(Copy2D),
@@ -982,7 +994,19 @@ impl PartialEq for Op {
             (Self::Unary(a), Self::Unary(b)) => a == b,
             (Self::Binary(a), Self::Binary(b)) => a == b,
             (Self::WhereCond(a), Self::WhereCond(b)) => a == b,
+            (Self::Conv1D(a), Self::Conv1D(b)) => a == b,
+            (Self::ConvTranspose1D(a), Self::ConvTranspose1D(b)) => a == b,
+            (Self::Conv2D(a), Self::Conv2D(b)) => a == b,
+            (Self::ConvTranspose2D(a), Self::ConvTranspose2D(b)) => a == b,
+            (Self::Pool2D(a), Self::Pool2D(b)) => a == b,
+            (Self::UpsampleNearest1D(a), Self::UpsampleNearest1D(b)) => a == b,
+            (Self::UpsampleNearest2D(a), Self::UpsampleNearest2D(b)) => a == b,
+            (Self::UpsampleBilinear2D(a), Self::UpsampleBilinear2D(b)) => a == b,
+            (Self::Gather(a), Self::Gather(b)) => a == b,
+            (Self::Scatter(a), Self::Scatter(b)) => a == b,
             (Self::IndexSelect(a), Self::IndexSelect(b)) => a == b,
+            (Self::IndexAdd(a), Self::IndexAdd(b)) => a == b,
+            (Self::Rand(a), Self::Rand(b)) => a == b,
             (Self::Matmul(a), Self::Matmul(b)) => a == b,
             (Self::CopyStridedSrc(a), Self::CopyStridedSrc(b)) => a == b,
             (Self::Copy2D(a), Self::Copy2D(b)) => a == b,
@@ -1011,7 +1035,19 @@ impl Op {
             Op::Unary(op) => op.srcs(),
             Op::Binary(op) => op.srcs(),
             Op::WhereCond(op) => op.srcs(),
+            Op::Conv1D(op) => op.srcs(),
+            Op::ConvTranspose1D(op) => op.srcs(),
+            Op::Conv2D(op) => op.srcs(),
+            Op::ConvTranspose2D(op) => op.srcs(),
+            Op::Pool2D(op) => op.srcs(),
+            Op::UpsampleNearest1D(op) => op.srcs(),
+            Op::UpsampleNearest2D(op) => op.srcs(),
+            Op::UpsampleBilinear2D(op) => op.srcs(),
+            Op::Gather(op) => op.srcs(),
+            Op::Scatter(op) => op.srcs(),
             Op::IndexSelect(op) => op.srcs(),
+            Op::IndexAdd(op) => op.srcs(),
+            Op::Rand(op) => op.srcs(),
             Op::Matmul(op) => op.srcs(),
             Op::CopyStridedSrc(op) => op.srcs(),
             Op::Copy2D(op) => op.srcs(),
@@ -1052,7 +1088,25 @@ impl Display for Op {
             Op::Unary(unary) => write!(f, "Unary({})", unary.op()),
             Op::Binary(binary) => write!(f, "Binary({})", binary.op()),
             Op::WhereCond(_where_cond) => write!(f, "WhereCond"),
+            Op::Conv1D(_) => write!(f, "Conv1D"),
+            Op::ConvTranspose1D(_) => write!(f, "ConvTranspose1D"),
+            Op::Conv2D(_) => write!(f, "Conv2D"),
+            Op::ConvTranspose2D(_) => write!(f, "ConvTranspose2D"),
+            Op::Pool2D(pool) => write!(f, "Pool2D({:?})", pool.op()),
+            Op::UpsampleNearest1D(_) => write!(f, "UpsampleNearest1D"),
+            Op::UpsampleNearest2D(_) => write!(f, "UpsampleNearest2D"),
+            Op::UpsampleBilinear2D(_) => write!(f, "UpsampleBilinear2D"),
+            Op::Gather(_) => write!(f, "Gather"),
+            Op::Scatter(scatter) => {
+                if scatter.add() {
+                    write!(f, "ScatterAdd")
+                } else {
+                    write!(f, "ScatterSet")
+                }
+            }
             Op::IndexSelect(_index_select) => write!(f, "IndexSelect"),
+            Op::IndexAdd(_) => write!(f, "IndexAdd"),
+            Op::Rand(_) => write!(f, "Rand"),
             Op::Matmul(_matmul) => write!(f, "Matmul"),
             Op::CopyStridedSrc(_copy_strided_src) => write!(f, "CopyStridedSrc"),
             Op::Copy2D(_copy2d) => write!(f, "Copy2D"),
@@ -1089,7 +1143,19 @@ impl BackendStorage for LazyStorage {
     }
 
     fn to_cpu_storage(&self) -> Result<CpuStorage> {
-        todo!()
+        #[cfg(feature = "metal")]
+        {
+            let device = crate::metal_backend::get_lazy_metal_device(self.lazy_device.ordinal())?;
+            let buffer = self.execute(device.clone())?;
+            device.synchronize()?;
+            let storage =
+                crate::MetalStorage::new(buffer, device, self.shape().elem_count(), self.dtype());
+            return storage.to_cpu_storage();
+        }
+        #[cfg(all(feature = "cuda", not(feature = "metal")))]
+        return crate::cuda_backend::lazy::to_cpu_storage(self);
+        #[cfg(not(any(feature = "metal", feature = "cuda")))]
+        crate::bail!("lazy tensors need the cuda or metal feature to be evaluated")
     }
 
     fn affine(&self, l: &Layout, mul: f64, add: f64) -> Result<Self> {
@@ -1103,7 +1169,7 @@ impl BackendStorage for LazyStorage {
     }
 
     fn powf(&self, l: &Layout, exp: f64) -> Result<Self> {
-        let op = Op::Powf(Powf::new(self.clone(), exp));
+        let op = Op::Powf(Powf::new(LazyStorage::copy(self, l), exp));
         Ok(LazyStorage::new(
             op,
             l,
@@ -1113,7 +1179,7 @@ impl BackendStorage for LazyStorage {
     }
 
     fn elu(&self, l: &Layout, alpha: f64) -> Result<Self> {
-        let op = Op::Elu(Elu::new(self.clone(), alpha));
+        let op = Op::Elu(Elu::new(LazyStorage::copy(self, l), alpha));
         Ok(LazyStorage::new(
             op,
             l,
@@ -1243,96 +1309,131 @@ impl BackendStorage for LazyStorage {
 
     fn conv1d(
         &self,
-        _l: &Layout,
-        _kernel: &Self,
-        _kernel_l: &Layout,
-        _params: &crate::conv::ParamsConv1D,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConv1D,
     ) -> Result<Self> {
-        todo!()
+        let out_dims = params.out_dims();
+        let op = Op::Conv1D(Conv::new(
+            LazyStorage::copy(self, l),
+            LazyStorage::copy(kernel, kernel_l),
+            params.clone(),
+        ));
+        Ok(self.new_node(op, out_dims, self.dtype()))
     }
 
     fn conv_transpose1d(
         &self,
-        _l: &Layout,
-        _kernel: &Self,
-        _kernel_l: &Layout,
-        _params: &crate::conv::ParamsConvTranspose1D,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConvTranspose1D,
     ) -> Result<Self> {
-        todo!()
+        let out_dims = params.out_dims();
+        let op = Op::ConvTranspose1D(Conv::new(
+            LazyStorage::copy(self, l),
+            LazyStorage::copy(kernel, kernel_l),
+            params.clone(),
+        ));
+        Ok(self.new_node(op, out_dims, self.dtype()))
     }
 
     fn conv2d(
         &self,
-        _l: &Layout,
-        _kernel: &Self,
-        _kernel_l: &Layout,
-        _params: &crate::conv::ParamsConv2D,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConv2D,
     ) -> Result<Self> {
-        todo!()
+        let out_dims = params.out_dims();
+        let op = Op::Conv2D(Conv::new(
+            LazyStorage::copy(self, l),
+            LazyStorage::copy(kernel, kernel_l),
+            params.clone(),
+        ));
+        Ok(self.new_node(op, out_dims, self.dtype()))
     }
 
     fn conv_transpose2d(
         &self,
-        _l: &Layout,
-        _kernel: &Self,
-        _kernel_l: &Layout,
-        _params: &crate::conv::ParamsConvTranspose2D,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConvTranspose2D,
     ) -> Result<Self> {
-        todo!()
+        let out_dims = params.out_dims();
+        let op = Op::ConvTranspose2D(Conv::new(
+            LazyStorage::copy(self, l),
+            LazyStorage::copy(kernel, kernel_l),
+            params.clone(),
+        ));
+        Ok(self.new_node(op, out_dims, self.dtype()))
     }
 
     fn avg_pool2d(
         &self,
-        _l: &Layout,
-        (_w_k, _h_k): (usize, usize),
-        (_w_stride, _h_stride): (usize, usize),
+        l: &Layout,
+        kernel_size: (usize, usize),
+        stride: (usize, usize),
     ) -> Result<Self> {
-        todo!()
+        self.pool2d(l, kernel_size, stride, PoolOp::Avg)
     }
 
     fn max_pool2d(
         &self,
-        _l: &Layout,
-        (_w_k, _h_k): (usize, usize),
-        (_w_stride, _h_stride): (usize, usize),
+        l: &Layout,
+        kernel_size: (usize, usize),
+        stride: (usize, usize),
     ) -> Result<Self> {
-        todo!()
+        self.pool2d(l, kernel_size, stride, PoolOp::Max)
     }
 
-    fn upsample_nearest1d(&self, _l: &Layout, _sz: usize) -> Result<Self> {
-        todo!()
+    fn upsample_nearest1d(&self, l: &Layout, sz: usize) -> Result<Self> {
+        let (n, c, _) = l.shape().dims3()?;
+        let op = Op::UpsampleNearest1D(UpsampleNearest1D::new(LazyStorage::copy(self, l), sz));
+        Ok(self.new_node(op, (n, c, sz), self.dtype()))
     }
 
-    fn upsample_nearest2d(&self, _l: &Layout, _out_w: usize, _out_h: usize) -> Result<Self> {
-        todo!()
+    fn upsample_nearest2d(&self, l: &Layout, h: usize, w: usize) -> Result<Self> {
+        let (n, c, _, _) = l.shape().dims4()?;
+        let op = Op::UpsampleNearest2D(UpsampleNearest2D::new(LazyStorage::copy(self, l), h, w));
+        Ok(self.new_node(op, (n, c, h, w), self.dtype()))
     }
 
-    fn gather(&self, _l: &Layout, _ids: &Self, _ids_l: &Layout, _dim: usize) -> Result<Self> {
-        todo!()
+    fn gather(&self, l: &Layout, ids: &Self, ids_l: &Layout, dim: usize) -> Result<Self> {
+        let op = Op::Gather(Gather::new(
+            LazyStorage::copy(self, l),
+            LazyStorage::copy(ids, ids_l),
+            dim,
+        ));
+        Ok(self.new_node(op, ids_l.shape().clone(), self.dtype()))
     }
 
     fn scatter_set(
         &mut self,
-        _l: &Layout,
-        _ids: &Self,
-        _ids_l: &Layout,
-        _src: &Self,
-        _src_l: &Layout,
-        _dim: usize,
+        l: &Layout,
+        ids: &Self,
+        ids_l: &Layout,
+        src: &Self,
+        src_l: &Layout,
+        dim: usize,
     ) -> Result<()> {
-        todo!()
+        self.scatter_into(l, ids, ids_l, src, src_l, dim, false);
+        Ok(())
     }
 
     fn scatter_add_set(
         &mut self,
-        _l: &Layout,
-        _ids: &Self,
-        _ids_l: &Layout,
-        _src: &Self,
-        _src_l: &Layout,
-        _dim: usize,
+        l: &Layout,
+        ids: &Self,
+        ids_l: &Layout,
+        src: &Self,
+        src_l: &Layout,
+        dim: usize,
     ) -> Result<()> {
-        todo!()
+        self.scatter_into(l, ids, ids_l, src, src_l, dim, true);
+        Ok(())
     }
 
     fn index_select(&self, ids: &Self, src_l: &Layout, ids_l: &Layout, dim: usize) -> Result<Self> {
@@ -1359,14 +1460,20 @@ impl BackendStorage for LazyStorage {
 
     fn index_add(
         &self,
-        _l: &Layout,
-        _ids: &Self,
-        _ids_l: &Layout,
-        _src: &Self,
-        _src_l: &Layout,
-        _dim: usize,
+        l: &Layout,
+        ids: &Self,
+        ids_l: &Layout,
+        src: &Self,
+        src_l: &Layout,
+        dim: usize,
     ) -> Result<Self> {
-        todo!()
+        let op = Op::IndexAdd(IndexAdd::new(
+            LazyStorage::copy(self, l),
+            LazyStorage::copy(ids, ids_l),
+            LazyStorage::copy(src, src_l),
+            dim,
+        ));
+        Ok(self.new_node(op, l.shape().clone(), self.dtype()))
     }
 
     fn matmul(
@@ -1419,14 +1526,78 @@ impl BackendStorage for LazyStorage {
 
     fn upsample_bilinear2d(
         &self,
-        _: &Layout,
-        _: usize,
-        _: usize,
-        _: bool,
-        _: Option<f64>,
-        _: Option<f64>,
+        l: &Layout,
+        h: usize,
+        w: usize,
+        align_corners: bool,
+        scale_h: Option<f64>,
+        scale_w: Option<f64>,
     ) -> Result<Self> {
-        todo!()
+        let (n, c, _, _) = l.shape().dims4()?;
+        let op = Op::UpsampleBilinear2D(UpsampleBilinear2D::new(
+            LazyStorage::copy(self, l),
+            h,
+            w,
+            align_corners,
+            scale_h,
+            scale_w,
+        ));
+        Ok(self.new_node(op, (n, c, h, w), self.dtype()))
+    }
+}
+
+impl LazyStorage {
+    /// A node producing a contiguous tensor of `shape` on this storage's device.
+    fn new_node<S: Into<Shape>>(&self, op: Op, shape: S, dtype: DType) -> Self {
+        LazyStorage::new(
+            op,
+            &Layout::contiguous(shape),
+            dtype,
+            self.lazy_device.clone(),
+        )
+    }
+
+    fn pool2d(
+        &self,
+        l: &Layout,
+        kernel_size: (usize, usize),
+        stride: (usize, usize),
+        op: PoolOp,
+    ) -> Result<Self> {
+        let (n, c, h, w) = l.shape().dims4()?;
+        let h_out = (h - kernel_size.0) / stride.0 + 1;
+        let w_out = (w - kernel_size.1) / stride.1 + 1;
+        let op = Op::Pool2D(Pool2D::new(
+            LazyStorage::copy(self, l),
+            kernel_size,
+            stride,
+            op,
+        ));
+        Ok(self.new_node(op, (n, c, h_out, w_out), self.dtype()))
+    }
+
+    /// `Arc` friendly in-place scatter. Like `copy_strided_src_into`, whatever the buffer held
+    /// is copied in first and the scatter is applied on top of it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scatter_into(
+        &self,
+        l: &Layout,
+        ids: &Self,
+        ids_l: &Layout,
+        src: &Self,
+        src_l: &Layout,
+        dim: usize,
+        add: bool,
+    ) {
+        let op = Op::Scatter(Scatter::new(
+            self.current_value(),
+            l.clone(),
+            LazyStorage::copy(ids, ids_l),
+            LazyStorage::copy(src, src_l),
+            dim,
+            add,
+        ));
+        self.set_op(op);
     }
 }
 
@@ -1509,36 +1680,59 @@ impl BackendDevice for LazyDevice {
         Ok(storage)
     }
 
-    fn rand_uniform(
-        &self,
-        _shape: &Shape,
-        _dtype: DType,
-        _min: f64,
-        _max: f64,
-    ) -> Result<Self::Storage> {
-        todo!()
+    fn rand_uniform(&self, shape: &Shape, dtype: DType, lo: f64, up: f64) -> Result<Self::Storage> {
+        self.rand(shape, dtype, RandKind::Uniform { lo, up })
     }
 
     fn rand_normal(
         &self,
-        _shape: &Shape,
-        _dtype: DType,
-        _mean: f64,
-        _stddev: f64,
+        shape: &Shape,
+        dtype: DType,
+        mean: f64,
+        std: f64,
     ) -> Result<Self::Storage> {
-        todo!()
+        self.rand(shape, dtype, RandKind::Normal { mean, std })
     }
 
-    fn set_seed(&self, _seed: u64) -> Result<()> {
-        todo!()
+    fn set_seed(&self, seed: u64) -> Result<()> {
+        self.backend_device()?.set_seed(seed)
     }
 
     fn get_current_seed(&self) -> Result<u64> {
-        todo!()
+        self.backend_device()?.get_current_seed()
     }
 
     fn synchronize(&self) -> Result<()> {
-        todo!()
+        self.backend_device()?.synchronize()
+    }
+}
+
+impl LazyDevice {
+    fn rand(&self, shape: &Shape, dtype: DType, kind: RandKind) -> Result<LazyStorage> {
+        let op = Op::Rand(Rand::new(shape.clone(), dtype, kind));
+        Ok(LazyStorage::new(
+            op,
+            &Layout::contiguous(shape),
+            dtype,
+            self.clone(),
+        ))
+    }
+
+    /// The eager device that evaluates this lazy device's graphs.
+    #[cfg(feature = "metal")]
+    fn backend_device(&self) -> Result<crate::MetalDevice> {
+        crate::metal_backend::get_lazy_metal_device(self.ordinal)
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "metal")))]
+    fn backend_device(&self) -> Result<crate::CudaDevice> {
+        let device = crate::cuda_backend::lazy::get_lazy_cuda_device(self.ordinal)?;
+        Ok(device.device().clone())
+    }
+
+    #[cfg(not(any(feature = "metal", feature = "cuda")))]
+    fn backend_device(&self) -> Result<crate::cpu_backend::CpuDevice> {
+        crate::bail!("lazy tensors need the cuda or metal feature to be evaluated")
     }
 }
 
@@ -2244,6 +2438,157 @@ mod tests {
         assert!(z.to_vec1::<f32>()?.is_empty());
         let e = Tensor::from_slice::<_, f32>(&[], 0, &device)?;
         assert!(e.affine(2.0, 0.0)?.to_vec1::<f32>()?.is_empty());
+        Ok(())
+    }
+
+    fn lazy_vs_eager<F>(f: F) -> Result<()>
+    where
+        F: FnMut(&Device) -> Result<Tensor>,
+    {
+        run_cmp(
+            f,
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+        )
+    }
+
+    #[test]
+    fn lazy_powf_elu_cmp() -> Result<()> {
+        lazy_vs_eager(|device| {
+            let x = Tensor::from_slice(&[-2.0f32, -0.5, 0.0, 0.5, 1.5, 3.0], (2, 3), device)?;
+            let y = Tensor::from_slice(&[0.0f32, -0.5, 1.0, 0.5, 2.0, 2.0], (2, 3), device)?;
+            let p = x.abs()?.powf(1.5)?;
+            let e = x.elu(0.7)?;
+            let lt = x.lt(&y)?.to_dtype(DType::F32)?;
+            let eq = x.eq(&y)?.to_dtype(DType::F32)?;
+            // A narrowed view keeps its offset through elu and powf.
+            let n = x.narrow(1, 1, 2)?.elu(1.0)?.powf(2.0)?;
+            Tensor::cat(
+                &[
+                    p.flatten_all()?,
+                    e.flatten_all()?,
+                    lt.flatten_all()?,
+                    eq.flatten_all()?,
+                    n.flatten_all()?,
+                ],
+                0,
+            )
+        })
+    }
+
+    #[test]
+    fn lazy_conv1d() -> Result<()> {
+        lazy_vs_eager(|device| {
+            let x = Tensor::arange(0f32, 48., device)?
+                .reshape((2, 3, 8))?
+                .affine(0.04, -1.0)?;
+            let k = Tensor::arange(0f32, 36., device)?
+                .reshape((4, 3, 3))?
+                .affine(0.02, -0.3)?;
+            let a = x.conv1d(&k, 1, 1, 1, 1)?;
+            let b = x.conv1d(&k, 0, 2, 1, 1)?;
+            let kt = Tensor::arange(0f32, 18., device)?
+                .reshape((3, 2, 3))?
+                .affine(0.02, -0.3)?;
+            let c = x.conv_transpose1d(&kt, 0, 0, 2, 1, 1)?;
+            Tensor::cat(&[a.flatten_all()?, b.flatten_all()?, c.flatten_all()?], 0)
+        })
+    }
+
+    #[test]
+    fn lazy_conv2d() -> Result<()> {
+        lazy_vs_eager(|device| {
+            let x = Tensor::arange(0f32, 72., device)?
+                .reshape((1, 2, 6, 6))?
+                .affine(0.03, -1.0)?;
+            let k = Tensor::arange(0f32, 54., device)?
+                .reshape((3, 2, 3, 3))?
+                .affine(0.02, -0.5)?;
+            let a = x.conv2d(&k, 1, 1, 1, 1)?;
+            let b = x.conv2d(&k, 0, 2, 1, 1)?;
+            let kt = Tensor::arange(0f32, 54., device)?
+                .reshape((2, 3, 3, 3))?
+                .affine(0.02, -0.5)?;
+            let c = x.conv_transpose2d(&kt, 0, 0, 2, 1)?;
+            Tensor::cat(&[a.flatten_all()?, b.flatten_all()?, c.flatten_all()?], 0)
+        })
+    }
+
+    #[test]
+    fn lazy_pool2d() -> Result<()> {
+        lazy_vs_eager(|device| {
+            let x = Tensor::arange(0f32, 216., device)?
+                .reshape((2, 3, 6, 6))?
+                .sin()?;
+            let a = x.avg_pool2d(2)?;
+            let m = x.max_pool2d_with_stride(3, 2)?;
+            // Pooling a strided view honours the view's layout.
+            let t = x.transpose(2, 3)?.avg_pool2d(2)?;
+            Tensor::cat(&[a.flatten_all()?, m.flatten_all()?, t.flatten_all()?], 0)
+        })
+    }
+
+    #[test]
+    fn lazy_upsample() -> Result<()> {
+        lazy_vs_eager(|device| {
+            let x = Tensor::arange(0f32, 24., device)?.reshape((1, 2, 3, 4))?;
+            let n = x.upsample_nearest2d(6, 8)?;
+            let b = x.upsample_bilinear2d(5, 7, false)?;
+            let c = x.upsample_bilinear2d(5, 7, true)?;
+            Tensor::cat(&[n.flatten_all()?, b.flatten_all()?, c.flatten_all()?], 0)
+        })
+    }
+
+    #[test]
+    fn lazy_gather_scatter() -> Result<()> {
+        lazy_vs_eager(|device| {
+            let x = Tensor::arange(0f32, 12., device)?.reshape((3, 4))?;
+            let ids = Tensor::new(&[[0u32, 2, 1, 3], [3, 1, 0, 2], [1, 1, 2, 2]], device)?;
+            let src = Tensor::arange(100f32, 112., device)?.reshape((3, 4))?;
+            let g = x.gather(&ids.narrow(0, 0, 2)?, 1)?;
+            let s = x.scatter(&ids, &src, 1)?;
+            let sa = x.scatter_add(&ids, &src, 1)?;
+            let ia = x.index_add(&Tensor::new(&[2u32, 0], device)?, &src.narrow(0, 1, 2)?, 0)?;
+            // In-place scatters keep what the tensor held before the write.
+            let z = Tensor::ones((3, 4), DType::F32, device)?;
+            z.scatter_set(&ids, &src, 1)?;
+            z.scatter_add_set(&ids, &src, 1)?;
+            Tensor::cat(
+                &[
+                    g.flatten_all()?,
+                    s.flatten_all()?,
+                    sa.flatten_all()?,
+                    ia.flatten_all()?,
+                    z.flatten_all()?,
+                ],
+                0,
+            )
+        })
+    }
+
+    #[test]
+    fn lazy_rand() -> Result<()> {
+        let device = Device::Lazy(LazyDevice::new(0)?);
+        device.set_seed(42)?;
+        let a = Tensor::rand(-1f32, 1., (4, 8), &device)?;
+        let n = Tensor::randn(0f32, 1., (4, 8), &device)?;
+        let h = Tensor::rand(0f32, 1., (4, 8), &device)?.to_dtype(DType::F16)?;
+        let a_vals = a.flatten_all()?.to_vec1::<f32>()?;
+        assert!(a_vals.iter().all(|v| (-1.0..1.0).contains(v)), "{a_vals:?}");
+        assert!(a_vals.iter().any(|v| *v != a_vals[0]), "{a_vals:?}");
+        let n_vals = n.flatten_all()?.to_vec1::<f32>()?;
+        assert!(n_vals.iter().all(|v| v.abs() < 8.0), "{n_vals:?}");
+        let h_vals = h.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        assert!(h_vals.iter().all(|v| (0.0..1.0).contains(v)), "{h_vals:?}");
+        // Random values feed the graph like any other node, and a draw is made once.
+        let twice = (&a + &a)?.flatten_all()?.to_vec1::<f32>()?;
+        let expected: Vec<f32> = a_vals.iter().map(|v| 2.0 * v).collect();
+        assert_eq!(twice, expected);
+        // The same seed gives the same draw.
+        device.set_seed(42)?;
+        assert_eq!(device.get_current_seed()?, 42);
+        let b = Tensor::rand(-1f32, 1., (4, 8), &device)?;
+        assert_eq!(a_vals, b.flatten_all()?.to_vec1::<f32>()?);
+        device.synchronize()?;
         Ok(())
     }
 }

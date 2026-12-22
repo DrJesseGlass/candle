@@ -1,7 +1,7 @@
 use crate::{
     lazy::{custom::LazyCustomOp, LazyStorage},
     op::{CmpOp, ReduceOp},
-    DType, Layout,
+    DType, Layout, Shape,
 };
 
 pub trait LazyOp {
@@ -37,6 +37,14 @@ impl Powf {
     pub fn new(src: LazyStorage, exp: f64) -> Powf {
         Powf { src, exp }
     }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn exp(&self) -> f64 {
+        self.exp
+    }
 }
 
 impl LazyOp for Powf {
@@ -54,6 +62,14 @@ pub struct Elu {
 impl Elu {
     pub fn new(src: LazyStorage, alpha: f64) -> Elu {
         Elu { src, alpha }
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn alpha(&self) -> f64 {
+        self.alpha
     }
 }
 
@@ -126,6 +142,18 @@ pub struct Cmp {
 impl Cmp {
     pub fn new(lhs: LazyStorage, rhs: LazyStorage, cmp_op: CmpOp) -> Self {
         Self { lhs, rhs, cmp_op }
+    }
+
+    pub fn op(&self) -> CmpOp {
+        self.cmp_op
+    }
+
+    pub fn lhs_l(&self) -> &Layout {
+        self.lhs.layout()
+    }
+
+    pub fn rhs_l(&self) -> &Layout {
+        self.rhs.layout()
     }
 }
 
@@ -236,47 +264,97 @@ impl LazyOp for WhereCond {
     }
 }
 
-/*
+/// A convolution of any kind: the input and kernel views plus the eager parameters.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Conv1D {
+pub struct Conv<P> {
     src: LazyStorage,
-    params: crate::conv::ParamsConv1D,
+    kernel: LazyStorage,
+    params: P,
+}
+
+impl<P> Conv<P> {
+    pub fn new(src: LazyStorage, kernel: LazyStorage, params: P) -> Self {
+        Self {
+            src,
+            kernel,
+            params,
+        }
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn kernel(&self) -> &LazyStorage {
+        &self.kernel
+    }
+
+    pub fn params(&self) -> &P {
+        &self.params
+    }
+}
+
+impl<P> LazyOp for Conv<P> {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        vec![&self.src, &self.kernel]
+    }
+}
+
+pub type Conv1D = Conv<crate::conv::ParamsConv1D>;
+pub type ConvTranspose1D = Conv<crate::conv::ParamsConvTranspose1D>;
+pub type Conv2D = Conv<crate::conv::ParamsConv2D>;
+pub type ConvTranspose2D = Conv<crate::conv::ParamsConvTranspose2D>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolOp {
+    Avg,
+    Max,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ConvTranspose1D {
+pub struct Pool2D {
     src: LazyStorage,
-    params: crate::conv::ParamsConvTranspose1D,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Conv2D {
-    lhs: LazyStorage,
-    rhs: LazyStorage,
-    params: crate::conv::ParamsConv2D,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConvTranspose2D {
-    lhs: LazyStorage,
-    rhs: LazyStorage,
-    params: crate::conv::ParamsConvTranspose2D,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AvgPool2D {
-    lhs: LazyStorage,
-    rhs: LazyStorage,
     kernel_size: (usize, usize),
     stride: (usize, usize),
+    op: PoolOp,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct MaxPool2D {
-    lhs: LazyStorage,
-    rhs: LazyStorage,
-    kernel_size: (usize, usize),
-    stride: (usize, usize),
+impl Pool2D {
+    pub fn new(
+        src: LazyStorage,
+        kernel_size: (usize, usize),
+        stride: (usize, usize),
+        op: PoolOp,
+    ) -> Self {
+        Self {
+            src,
+            kernel_size,
+            stride,
+            op,
+        }
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn kernel_size(&self) -> (usize, usize) {
+        self.kernel_size
+    }
+
+    pub fn stride(&self) -> (usize, usize) {
+        self.stride
+    }
+
+    pub fn op(&self) -> PoolOp {
+        self.op
+    }
+}
+
+impl LazyOp for Pool2D {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        vec![&self.src]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -285,27 +363,292 @@ pub struct UpsampleNearest1D {
     size: usize,
 }
 
+impl UpsampleNearest1D {
+    pub fn new(src: LazyStorage, size: usize) -> Self {
+        Self { src, size }
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl LazyOp for UpsampleNearest1D {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        vec![&self.src]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpsampleNearest2D {
+    src: LazyStorage,
+    h: usize,
+    w: usize,
+}
+
+impl UpsampleNearest2D {
+    pub fn new(src: LazyStorage, h: usize, w: usize) -> Self {
+        Self { src, h, w }
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn h(&self) -> usize {
+        self.h
+    }
+
+    pub fn w(&self) -> usize {
+        self.w
+    }
+}
+
+impl LazyOp for UpsampleNearest2D {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        vec![&self.src]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpsampleBilinear2D {
+    src: LazyStorage,
+    h: usize,
+    w: usize,
+    align_corners: bool,
+    scale_h: Option<f64>,
+    scale_w: Option<f64>,
+}
+
+impl UpsampleBilinear2D {
+    pub fn new(
+        src: LazyStorage,
+        h: usize,
+        w: usize,
+        align_corners: bool,
+        scale_h: Option<f64>,
+        scale_w: Option<f64>,
+    ) -> Self {
+        Self {
+            src,
+            h,
+            w,
+            align_corners,
+            scale_h,
+            scale_w,
+        }
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn h(&self) -> usize {
+        self.h
+    }
+
+    pub fn w(&self) -> usize {
+        self.w
+    }
+
+    pub fn align_corners(&self) -> bool {
+        self.align_corners
+    }
+
+    pub fn scale_h(&self) -> Option<f64> {
+        self.scale_h
+    }
+
+    pub fn scale_w(&self) -> Option<f64> {
+        self.scale_w
+    }
+}
+
+impl LazyOp for UpsampleBilinear2D {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        vec![&self.src]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gather {
+    src: LazyStorage,
     ids: LazyStorage,
-    ids_l: Layout,
     dim: usize,
 }
 
+impl Gather {
+    pub fn new(src: LazyStorage, ids: LazyStorage, dim: usize) -> Self {
+        Self { src, ids, dim }
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn ids(&self) -> &LazyStorage {
+        &self.ids
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+}
+
+impl LazyOp for Gather {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        vec![&self.src, &self.ids]
+    }
+}
+
+/// An in-place scatter into the node's buffer. `previous` holds what the buffer contained
+/// before the write and is copied in first, see `LazyStorage::scatter_into`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ScatterSet {
+pub struct Scatter {
+    previous: Option<LazyStorage>,
+    layout: Layout,
+    ids: LazyStorage,
     src: LazyStorage,
-    src_l: Layout,
     dim: usize,
+    add: bool,
+}
+
+impl Scatter {
+    pub fn new(
+        previous: Option<LazyStorage>,
+        layout: Layout,
+        ids: LazyStorage,
+        src: LazyStorage,
+        dim: usize,
+        add: bool,
+    ) -> Self {
+        Self {
+            previous,
+            layout,
+            ids,
+            src,
+            dim,
+            add,
+        }
+    }
+
+    pub fn previous(&self) -> Option<&LazyStorage> {
+        self.previous.as_ref()
+    }
+
+    /// Layout of the destination as seen by the caller.
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn ids(&self) -> &LazyStorage {
+        &self.ids
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// `true` for scatter-add, `false` for scatter-set.
+    pub fn add(&self) -> bool {
+        self.add
+    }
+}
+
+impl LazyOp for Scatter {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        let mut srcs = Vec::with_capacity(3);
+        if let Some(previous) = &self.previous {
+            srcs.push(previous);
+        }
+        srcs.push(&self.ids);
+        srcs.push(&self.src);
+        srcs
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ScatterAddSet {
+pub struct IndexAdd {
     src: LazyStorage,
-    src_l: Layout,
+    ids: LazyStorage,
+    add: LazyStorage,
     dim: usize,
 }
- */
+
+impl IndexAdd {
+    pub fn new(src: LazyStorage, ids: LazyStorage, add: LazyStorage, dim: usize) -> Self {
+        Self { src, ids, add, dim }
+    }
+
+    pub fn src(&self) -> &LazyStorage {
+        &self.src
+    }
+
+    pub fn ids(&self) -> &LazyStorage {
+        &self.ids
+    }
+
+    /// The values added at the indexed positions.
+    pub fn add(&self) -> &LazyStorage {
+        &self.add
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+}
+
+impl LazyOp for IndexAdd {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        vec![&self.src, &self.ids, &self.add]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RandKind {
+    Uniform { lo: f64, up: f64 },
+    Normal { mean: f64, std: f64 },
+}
+
+/// Random values drawn by the backend device when the node is evaluated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rand {
+    shape: Shape,
+    dtype: DType,
+    kind: RandKind,
+}
+
+impl Rand {
+    pub fn new(shape: Shape, dtype: DType, kind: RandKind) -> Self {
+        Self { shape, dtype, kind }
+    }
+
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn kind(&self) -> RandKind {
+        self.kind
+    }
+}
+
+impl LazyOp for Rand {
+    fn srcs(&self) -> Vec<&LazyStorage> {
+        vec![]
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexSelect {
