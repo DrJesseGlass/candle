@@ -19,7 +19,10 @@ pub mod lazy;
 mod utils;
 pub use device::{CudaDevice, DeviceId};
 pub use error::{CudaError, WrapErr};
-pub use utils::{Map1, Map1Any, Map2, Map2Any, Map2InPlace, Map3, S};
+pub use utils::{
+    Map1, Map1Any, Map1AnyInto, Map1Into, Map2, Map2Any, Map2AnyInto, Map2InPlace, Map2Into, Map3,
+    S,
+};
 
 pub enum SlicePtrOrNull<T> {
     Ptr(CudaSlice<T>),
@@ -101,13 +104,14 @@ pub fn kernel_name<T: WithDType>(root: &str) -> String {
 }
 
 struct Affine(f64, f64);
-impl Map1 for Affine {
+impl Map1Into for Affine {
     fn f<T: DeviceRepr + WithDType>(
         &self,
         src: &CudaSlice<T>,
         dev: &CudaDevice,
         layout: &Layout,
-    ) -> Result<CudaSlice<T>> {
+        out: &mut CudaSlice<T>,
+    ) -> Result<()> {
         let shape = layout.shape();
         let dims = shape.dims();
         let el = shape.elem_count();
@@ -115,30 +119,29 @@ impl Map1 for Affine {
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>("affine"), &kernels::AFFINE)?;
-        // SAFETY: Set later by running the kernel.
-        let out = unsafe { dev.alloc::<T>(el)? };
         let mut builder = func.builder();
         barg!(builder, el);
         barg!(builder, dims.len());
         ds.builder_arg(&mut builder);
         builder.arg(src);
-        builder.arg(&out);
+        builder.arg(out);
         barg!(builder, T::from_f64(self.0));
         barg!(builder, T::from_f64(self.1));
         // SAFETY: ffi.
         unsafe { builder.launch(cfg).w() }?;
-        Ok(out)
+        Ok(())
     }
 }
 
 struct Elu(f64);
-impl Map1 for Elu {
+impl Map1Into for Elu {
     fn f<T: DeviceRepr + WithDType>(
         &self,
         src: &CudaSlice<T>,
         dev: &CudaDevice,
         layout: &Layout,
-    ) -> Result<CudaSlice<T>> {
+        out: &mut CudaSlice<T>,
+    ) -> Result<()> {
         let shape = layout.shape();
         let dims = shape.dims();
         let el = shape.elem_count();
@@ -146,18 +149,16 @@ impl Map1 for Elu {
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>("uelu"), &kernels::UNARY)?;
-        // SAFETY: Set later by running the kernel.
-        let out = unsafe { dev.alloc::<T>(el)? };
         let mut builder = func.builder();
         barg!(builder, el);
         barg!(builder, dims.len());
         ds.builder_arg(&mut builder);
         barg!(builder, T::from_f64(self.0));
         builder.arg(src);
-        builder.arg(&out);
+        builder.arg(out);
         // SAFETY: ffi.
         unsafe { builder.launch(cfg) }.w()?;
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -263,13 +264,14 @@ impl Map1 for Im2Col {
 }
 
 struct Powf(f64);
-impl Map1 for Powf {
+impl Map1Into for Powf {
     fn f<T: DeviceRepr + WithDType>(
         &self,
         src: &CudaSlice<T>,
         dev: &CudaDevice,
         layout: &Layout,
-    ) -> Result<CudaSlice<T>> {
+        out: &mut CudaSlice<T>,
+    ) -> Result<()> {
         let shape = layout.shape();
         let dims = shape.dims();
         let el = shape.elem_count();
@@ -277,30 +279,28 @@ impl Map1 for Powf {
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>("upowf"), &kernels::UNARY)?;
-        // SAFETY: Set later by running the kernel.
-        let out = unsafe { dev.alloc::<T>(el)? };
         let mut builder = func.builder();
         barg!(builder, el);
         barg!(builder, dims.len());
         ds.builder_arg(&mut builder);
         barg!(builder, T::from_f64(self.0));
         builder.arg(src);
-        builder.arg(&out);
+        builder.arg(out);
         // SAFETY: ffi.
         unsafe { builder.launch(cfg) }.w()?;
-        Ok(out)
+        Ok(())
     }
 }
 
 struct FastReduce<'a>(&'a [usize], ReduceOp);
-impl Map1Any for FastReduce<'_> {
-    fn f<T: DeviceRepr + WithDType + ValidAsZeroBits, W: Fn(CudaSlice<T>) -> S>(
+impl Map1AnyInto for FastReduce<'_> {
+    fn f<T: DeviceRepr + WithDType + ValidAsZeroBits + CudaDType>(
         &self,
         src: &CudaSlice<T>,
         dev: &CudaDevice,
         layout: &Layout,
-        wrap: W,
-    ) -> Result<S> {
+        out: &mut CudaStorage,
+    ) -> Result<()> {
         let src_stride = layout.stride();
         let src_dims = layout.shape().dims();
         let src_el: usize = src_dims.iter().product();
@@ -345,31 +345,29 @@ impl Map1Any for FastReduce<'_> {
         }
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::REDUCE)?;
         if return_index {
-            // SAFETY: filled in by the follow up kernel.
-            let out = unsafe { dev.alloc::<u32>(dst_el)? };
+            let out = u32::as_cuda_slice_mut(out)?;
             let mut builder = func.builder();
             barg!(builder, src_el);
             barg!(builder, el_to_sum_per_block);
             barg!(builder, src_dims.len());
             builder.arg(&ds);
             builder.arg(src);
-            builder.arg(&out);
+            builder.arg(out);
             // SAFETY: ffi.
             unsafe { builder.launch(cfg) }.w()?;
-            Ok(S::U32(out))
+            Ok(())
         } else {
-            // SAFETY: filled in by the follow up kernel.
-            let out = unsafe { dev.alloc::<T>(dst_el)? };
+            let out = T::as_cuda_slice_mut(out)?;
             let mut builder = func.builder();
             barg!(builder, src_el);
             barg!(builder, el_to_sum_per_block);
             barg!(builder, src_dims.len());
             builder.arg(&ds);
             builder.arg(src);
-            builder.arg(&out);
+            builder.arg(out);
             // SAFETY: ffi.
             unsafe { builder.launch(cfg) }.w()?;
-            Ok(wrap(out))
+            Ok(())
         }
     }
 }
@@ -381,19 +379,23 @@ impl<U: UnaryOpT> Map1 for U {
         dev: &CudaDevice,
         layout: &Layout,
     ) -> Result<CudaSlice<T>> {
-        UnaryKernel(U::KERNEL).f(src, dev, layout)
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { dev.alloc::<T>(layout.shape().elem_count())? };
+        UnaryKernel(U::KERNEL).f(src, dev, layout, &mut out)?;
+        Ok(out)
     }
 }
 
 /// Unary op identified by its kernel name, as stored in lazy graphs.
 pub(crate) struct UnaryKernel(pub &'static str);
-impl Map1 for UnaryKernel {
+impl Map1Into for UnaryKernel {
     fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
         &self,
         src: &CudaSlice<T>,
         dev: &CudaDevice,
         layout: &Layout,
-    ) -> Result<CudaSlice<T>> {
+        out: &mut CudaSlice<T>,
+    ) -> Result<()> {
         let shape = layout.shape();
         let dims = shape.dims();
         let el_count = shape.elem_count();
@@ -401,17 +403,15 @@ impl Map1 for UnaryKernel {
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>(self.0), &kernels::UNARY)?;
-        // SAFETY: Set later by running the kernel.
-        let mut out = unsafe { dev.alloc::<T>(el_count)? };
         let mut builder = func.builder();
         barg!(builder, el_count);
         barg!(builder, dims.len());
         ds.builder_arg(&mut builder);
         builder.arg(src);
-        builder.arg(&mut out);
+        builder.arg(out);
         // SAFETY: ffi.
         unsafe { builder.launch(cfg) }.w()?;
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -422,13 +422,22 @@ fn slice_ptr<T: DeviceRepr>(v: &CudaSlice<T>, lo: usize) -> (u64, cudarc::driver
 }
 
 struct IndexSelect<'a>(&'a CudaStorage, &'a Layout, usize);
-impl Map1 for IndexSelect<'_> {
+impl IndexSelect<'_> {
+    /// Shape of the result of selecting along `self.2` from a source of layout `src_l`.
+    fn out_shape(&self, src_l: &Layout) -> crate::Shape {
+        let mut dims = src_l.dims().to_vec();
+        dims[self.2] = self.1.shape().elem_count();
+        crate::Shape::from(dims)
+    }
+}
+impl Map1Into for IndexSelect<'_> {
     fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
         &self,
         src: &CudaSlice<T>,
         dev: &CudaDevice,
         src_l: &Layout,
-    ) -> Result<CudaSlice<T>> {
+        out: &mut CudaSlice<T>,
+    ) -> Result<()> {
         let ids_l = &self.1;
         let (name, (ids, _guard)) = match &self.0.slice {
             CudaStorageSlice::U32(slice) => ("is_u32", slice_ptr(slice, ids_l.start_offset())),
@@ -455,33 +464,32 @@ impl Map1 for IndexSelect<'_> {
         let dst_el = ids_shape.elem_count() * left_size * right_size;
         let cfg = LaunchConfig::for_num_elems(dst_el as u32);
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
-        // SAFETY: Set later by running the kernel.
-        let out = unsafe { dev.alloc::<T>(dst_el)? };
         let mut builder = func.builder();
         barg!(builder, dst_el);
         barg!(builder, ids_dims.len());
         builder.arg(&ds);
         barg!(builder, ids);
         builder.arg(&src);
-        builder.arg(&out);
+        builder.arg(out);
         barg!(builder, left_size);
         barg!(builder, src_dim_size);
         barg!(builder, ids_dim_size);
         barg!(builder, right_size);
         // SAFETY: ffi.
         unsafe { builder.launch(cfg) }.w()?;
-        Ok(out)
+        Ok(())
     }
 }
 
 struct Gather<'a>(&'a CudaStorage, &'a Layout, usize);
-impl Map1 for Gather<'_> {
+impl Map1Into for Gather<'_> {
     fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
         &self,
         src: &CudaSlice<T>,
         dev: &CudaDevice,
         src_l: &Layout,
-    ) -> Result<CudaSlice<T>> {
+        out: &mut CudaSlice<T>,
+    ) -> Result<()> {
         let ids = &self.0;
         let ids_l = &self.1;
         let dim = self.2;
@@ -510,20 +518,18 @@ impl Map1 for Gather<'_> {
         let src_dim_sz = src_l.dims()[dim];
         let ids_dim_sz = ids_l.dims()[dim];
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
-        // SAFETY: Set later by running the kernel.
-        let out = unsafe { dev.alloc::<T>(el)? };
         let mut builder = func.builder();
         barg!(builder, el);
         barg!(builder, ids);
         builder.arg(&src);
-        builder.arg(&out);
+        builder.arg(out);
         barg!(builder, left_sz);
         barg!(builder, src_dim_sz);
         barg!(builder, ids_dim_sz);
         barg!(builder, right_sz);
         // SAFETY: ffi.
         unsafe { builder.launch(cfg) }.w()?;
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -1047,7 +1053,7 @@ impl Map1 for UpsampleBilinear2D {
 }
 
 struct WhereCond<'a>(&'a CudaStorage, &'a Layout);
-impl Map2 for WhereCond<'_> {
+impl Map2Into for WhereCond<'_> {
     fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
         &self,
         t: &CudaSlice<T>,
@@ -1055,7 +1061,8 @@ impl Map2 for WhereCond<'_> {
         f: &CudaSlice<T>,
         layout_f: &Layout,
         dev: &CudaDevice,
-    ) -> Result<CudaSlice<T>> {
+        out: &mut CudaSlice<T>,
+    ) -> Result<()> {
         let ids_l = &self.1;
         let ((ids, _guard), name) = match &self.0.slice {
             CudaStorageSlice::U8(slice) => {
@@ -1086,8 +1093,6 @@ impl Map2 for WhereCond<'_> {
         let t = &t.slice(layout_t.start_offset()..);
         let f = &f.slice(layout_f.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::TERNARY)?;
-        // SAFETY: Set later by running the kernel.
-        let out = unsafe { dev.alloc::<T>(el)? };
         let mut builder = func.builder();
         barg!(builder, el);
         barg!(builder, dims.len());
@@ -1095,10 +1100,10 @@ impl Map2 for WhereCond<'_> {
         barg!(builder, ids);
         builder.arg(t);
         builder.arg(f);
-        builder.arg(&out);
+        builder.arg(out);
         // SAFETY: ffi
         unsafe { builder.launch(cfg) }.w()?;
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -1111,13 +1116,16 @@ impl<U: crate::op::BinaryOpT> Map2 for U {
         rhs_l: &Layout,
         dev: &CudaDevice,
     ) -> Result<CudaSlice<T>> {
-        BinaryKernel(U::KERNEL).f(lhs, lhs_l, rhs, rhs_l, dev)
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { dev.alloc::<T>(lhs_l.shape().elem_count())? };
+        BinaryKernel(U::KERNEL).f(lhs, lhs_l, rhs, rhs_l, dev, &mut out)?;
+        Ok(out)
     }
 }
 
 /// Binary op identified by its kernel name, as stored in lazy graphs.
 pub(crate) struct BinaryKernel(pub &'static str);
-impl Map2 for BinaryKernel {
+impl Map2Into for BinaryKernel {
     fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
         &self,
         lhs: &CudaSlice<T>,
@@ -1125,7 +1133,8 @@ impl Map2 for BinaryKernel {
         rhs: &CudaSlice<T>,
         rhs_l: &Layout,
         dev: &CudaDevice,
-    ) -> Result<CudaSlice<T>> {
+        out: &mut CudaSlice<T>,
+    ) -> Result<()> {
         let shape = lhs_l.shape();
         let dims = shape.dims();
         let elem_count = shape.elem_count();
@@ -1138,23 +1147,21 @@ impl Map2 for BinaryKernel {
         let lhs = &lhs.slice(lhs_l.start_offset()..);
         let rhs = &rhs.slice(rhs_l.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>(self.0), &kernels::BINARY)?;
-        // SAFETY: Set later by running the kernel.
-        let out = unsafe { dev.alloc::<T>(elem_count)? };
         let mut builder = func.builder();
         barg!(builder, elem_count);
         barg!(builder, dims.len());
         dims_and_strides.builder_arg(&mut builder);
         builder.arg(lhs);
         builder.arg(rhs);
-        builder.arg(&out);
+        builder.arg(out);
         // SAFETY: ffi
         unsafe { builder.launch(cfg) }.w()?;
-        Ok(out)
+        Ok(())
     }
 }
 
 struct Cmp(CmpOp);
-impl Map2Any for Cmp {
+impl Map2AnyInto for Cmp {
     fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
         &self,
         lhs: &CudaSlice<T>,
@@ -1162,7 +1169,8 @@ impl Map2Any for Cmp {
         rhs: &CudaSlice<T>,
         rhs_l: &Layout,
         dev: &CudaDevice,
-    ) -> Result<S> {
+        out: &mut CudaStorage,
+    ) -> Result<()> {
         let shape = lhs_l.shape();
         let dims = shape.dims();
         let elem_count = shape.elem_count();
@@ -1183,18 +1191,17 @@ impl Map2Any for Cmp {
             CmpOp::Ge => "ge",
         };
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::BINARY)?;
-        // SAFETY: Set later by running the kernel.
-        let out = unsafe { dev.alloc::<u8>(elem_count)? };
+        let out = u8::as_cuda_slice_mut(out)?;
         let mut builder = func.builder();
         barg!(builder, elem_count);
         barg!(builder, dims.len());
         dims_and_strides.builder_arg(&mut builder);
         builder.arg(lhs);
         builder.arg(rhs);
-        builder.arg(&out);
+        builder.arg(out);
         // SAFETY: ffi
         unsafe { builder.launch(cfg) }.w()?;
-        Ok(S::U8(out))
+        Ok(())
     }
 }
 
@@ -1461,6 +1468,142 @@ fn gemm_config<T>(
     })
 }
 
+impl CudaStorage {
+    /// Casts `self` read through `layout` into `dst`, which holds `layout.shape().elem_count()`
+    /// elements of the target dtype.
+    pub(crate) fn to_dtype_into(&self, layout: &Layout, dst: &mut CudaStorage) -> Result<()> {
+        fn launch<T: DeviceRepr>(
+            func: &device::CudaFunc,
+            cfg: LaunchConfig,
+            el: usize,
+            rank: usize,
+            ds: &SlicePtrOrNull<usize>,
+            inp: u64,
+            out: &mut CudaSlice<T>,
+        ) -> Result<()> {
+            let mut builder = func.builder();
+            barg!(builder, el);
+            barg!(builder, rank);
+            ds.builder_arg(&mut builder);
+            barg!(builder, inp);
+            builder.arg(out);
+            // SAFETY: ffi.
+            unsafe { builder.launch(cfg) }.w()?;
+            Ok(())
+        }
+
+        let shape = layout.shape();
+        let rank = shape.dims().len();
+        let el = shape.elem_count();
+        let cfg = LaunchConfig::for_num_elems(el as u32);
+        let dev = self.device();
+        let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
+        let start_o = layout.start_offset();
+        // This returns an i64 rather than a &i64, this is useful to get around some temporary
+        // lifetime issue and is safe as long as self.slice does not go out of scope before inp
+        // is used.
+        let (inp, _guard) = match &self.slice {
+            CudaStorageSlice::U8(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::U32(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::I16(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::I32(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::I64(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::BF16(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::F16(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::F32(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::F64(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::F8E4M3(inp) => slice_ptr(inp, start_o),
+            CudaStorageSlice::F4(_)
+            | CudaStorageSlice::F6E2M3(_)
+            | CudaStorageSlice::F6E3M2(_)
+            | CudaStorageSlice::F8E8M0(_) => {
+                return Err(CudaError::UnsupportedDtype {
+                    dtype: self.dtype(),
+                    op: "to_dtype",
+                }
+                .into());
+            }
+        };
+
+        let kernel_name = format!("cast_{}_{}", self.dtype().as_str(), dst.dtype().as_str());
+        let func = dev.get_or_load_func(&kernel_name, &kernels::CAST)?;
+        match &mut dst.slice {
+            CudaStorageSlice::U8(out) => launch(&func, cfg, el, rank, &ds, inp, out),
+            CudaStorageSlice::U32(out) => launch(&func, cfg, el, rank, &ds, inp, out),
+            CudaStorageSlice::I64(out) => launch(&func, cfg, el, rank, &ds, inp, out),
+            CudaStorageSlice::BF16(out) => launch(&func, cfg, el, rank, &ds, inp, out),
+            CudaStorageSlice::F16(out) => launch(&func, cfg, el, rank, &ds, inp, out),
+            CudaStorageSlice::F32(out) => launch(&func, cfg, el, rank, &ds, inp, out),
+            CudaStorageSlice::F64(out) => launch(&func, cfg, el, rank, &ds, inp, out),
+            CudaStorageSlice::F8E4M3(out) => launch(&func, cfg, el, rank, &ds, inp, out),
+            CudaStorageSlice::I16(_) | CudaStorageSlice::I32(_) => {
+                Err(CudaError::InternalError("i16,i32 dtypes are not supported").into())
+            }
+            CudaStorageSlice::F6E2M3(_)
+            | CudaStorageSlice::F6E3M2(_)
+            | CudaStorageSlice::F4(_)
+            | CudaStorageSlice::F8E8M0(_) => {
+                Err(CudaError::InternalError("Dummy types not supported in CUDA backend").into())
+            }
+        }
+    }
+
+    /// Batched matmul of `self` and `rhs` written into `out`, which holds `b * m * n` elements
+    /// of the operands' dtype.
+    pub(crate) fn matmul_into(
+        &self,
+        rhs: &Self,
+        (b, m, n, k): (usize, usize, usize, usize),
+        lhs_l: &Layout,
+        rhs_l: &Layout,
+        out: &mut Self,
+    ) -> Result<()> {
+        match (&self.slice, &rhs.slice, &mut out.slice) {
+            (
+                CudaStorageSlice::BF16(lhs),
+                CudaStorageSlice::BF16(rhs),
+                CudaStorageSlice::BF16(out),
+            ) => {
+                let lhs = &lhs.slice(lhs_l.start_offset()..);
+                let rhs = &rhs.slice(rhs_l.start_offset()..);
+                let cfg = gemm_config(bf16::ONE, bf16::ZERO, (b, m, n, k), lhs_l, rhs_l)?;
+                unsafe { gemm_strided_batched_bf16(&self.device.blas, cfg, rhs, lhs, out) }.w()
+            }
+            (
+                CudaStorageSlice::F16(lhs),
+                CudaStorageSlice::F16(rhs),
+                CudaStorageSlice::F16(out),
+            ) => {
+                let lhs = &lhs.slice(lhs_l.start_offset()..);
+                let rhs = &rhs.slice(rhs_l.start_offset()..);
+                let cfg = gemm_config(f16::ONE, f16::ZERO, (b, m, n, k), lhs_l, rhs_l)?;
+                unsafe { gemm_strided_batched_f16(&self.device.blas, cfg, rhs, lhs, out) }.w()
+            }
+            (
+                CudaStorageSlice::F32(lhs),
+                CudaStorageSlice::F32(rhs),
+                CudaStorageSlice::F32(out),
+            ) => {
+                let lhs = &lhs.slice(lhs_l.start_offset()..);
+                let rhs = &rhs.slice(rhs_l.start_offset()..);
+                let cfg = gemm_config(1., 0., (b, m, n, k), lhs_l, rhs_l)?;
+                unsafe { gemm_strided_batched_f32(&self.device.blas, cfg, rhs, lhs, out) }.w()
+            }
+            (
+                CudaStorageSlice::F64(lhs),
+                CudaStorageSlice::F64(rhs),
+                CudaStorageSlice::F64(out),
+            ) => {
+                let lhs = &lhs.slice(lhs_l.start_offset()..);
+                let rhs = &rhs.slice(rhs_l.start_offset()..);
+                let cfg = gemm_config(1., 0., (b, m, n, k), lhs_l, rhs_l)?;
+                unsafe { self.device.blas.gemm_strided_batched(cfg, rhs, lhs, out) }.w()
+            }
+            _ => Err(CudaError::InternalError("dtype mismatch in matmul op"))?,
+        }
+    }
+}
+
 impl BackendStorage for CudaStorage {
     type Device = CudaDevice;
 
@@ -1534,174 +1677,62 @@ impl BackendStorage for CudaStorage {
     }
 
     fn to_dtype(&self, layout: &Layout, dtype: DType) -> Result<Self> {
-        let shape = layout.shape();
-        let dims = shape.dims();
-        let el = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(el as u32);
-        let dev = self.device();
-        let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
-        let start_o = layout.start_offset();
-        // This returns an i64 rather than a &i64, this is useful to get around some temporary
-        // lifetime issue and is safe as long as self.slice does not go out of scope before inp
-        // is used.
-        let (inp, _guard) = match &self.slice {
-            CudaStorageSlice::U8(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::U32(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::I16(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::I32(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::I64(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::BF16(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F16(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F32(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F64(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F8E4M3(inp) => slice_ptr(inp, start_o),
-            CudaStorageSlice::F4(_)
-            | CudaStorageSlice::F6E2M3(_)
-            | CudaStorageSlice::F6E3M2(_)
-            | CudaStorageSlice::F8E8M0(_) => {
-                return Err(CudaError::UnsupportedDtype {
-                    dtype: self.dtype(),
-                    op: "to_dtype",
-                }
-                .into());
-            }
-        };
-        let inp = &inp;
-
-        let kernel_name = format!("cast_{}_{}", self.dtype().as_str(), dtype.as_str());
-        let func = dev.get_or_load_func(&kernel_name, &kernels::CAST)?;
-        let slice = match dtype {
-            DType::U8 => {
-                let out = unsafe { dev.alloc::<u8>(el)? };
-                let mut builder = func.builder();
-                barg!(builder, el);
-                barg!(builder, dims.len());
-                ds.builder_arg(&mut builder);
-                barg!(builder, *inp);
-                builder.arg(&out);
-                unsafe { builder.launch(cfg) }.w()?;
-                CudaStorageSlice::U8(out)
-            }
-            DType::U32 => {
-                let out = unsafe { dev.alloc::<u32>(el)? };
-                let mut builder = func.builder();
-                barg!(builder, el);
-                barg!(builder, dims.len());
-                ds.builder_arg(&mut builder);
-                barg!(builder, *inp);
-                builder.arg(&out);
-                unsafe { builder.launch(cfg) }.w()?;
-                CudaStorageSlice::U32(out)
-            }
-            DType::I64 => {
-                let out = unsafe { dev.alloc::<i64>(el)? };
-                let mut builder = func.builder();
-                barg!(builder, el);
-                barg!(builder, dims.len());
-                ds.builder_arg(&mut builder);
-                barg!(builder, *inp);
-                builder.arg(&out);
-                unsafe { builder.launch(cfg) }.w()?;
-                CudaStorageSlice::I64(out)
-            }
-            DType::BF16 => {
-                let out = unsafe { dev.alloc::<bf16>(el)? };
-                let mut builder = func.builder();
-                barg!(builder, el);
-                barg!(builder, dims.len());
-                ds.builder_arg(&mut builder);
-                barg!(builder, *inp);
-                builder.arg(&out);
-                unsafe { builder.launch(cfg) }.w()?;
-                CudaStorageSlice::BF16(out)
-            }
-            DType::F16 => {
-                let out = unsafe { dev.alloc::<f16>(el)? };
-                let mut builder = func.builder();
-                barg!(builder, el);
-                barg!(builder, dims.len());
-                ds.builder_arg(&mut builder);
-                barg!(builder, *inp);
-                builder.arg(&out);
-                unsafe { builder.launch(cfg) }.w()?;
-                CudaStorageSlice::F16(out)
-            }
-            DType::F32 => {
-                let out = unsafe { dev.alloc::<f32>(el)? };
-                let mut builder = func.builder();
-                barg!(builder, el);
-                barg!(builder, dims.len());
-                ds.builder_arg(&mut builder);
-                barg!(builder, *inp);
-                builder.arg(&out);
-                unsafe { builder.launch(cfg) }.w()?;
-                CudaStorageSlice::F32(out)
-            }
-            DType::F64 => {
-                let out = unsafe { dev.alloc::<f64>(el)? };
-                let mut builder = func.builder();
-                barg!(builder, el);
-                barg!(builder, dims.len());
-                ds.builder_arg(&mut builder);
-                barg!(builder, *inp);
-                builder.arg(&out);
-                unsafe { builder.launch(cfg) }.w()?;
-                CudaStorageSlice::F64(out)
-            }
-            DType::F8E4M3 => {
-                let out = unsafe { dev.alloc::<float8::F8E4M3>(el)? };
-                let mut builder = func.builder();
-                barg!(builder, el);
-                barg!(builder, dims.len());
-                ds.builder_arg(&mut builder);
-                barg!(builder, *inp);
-                builder.arg(&out);
-                unsafe { builder.launch(cfg) }.w()?;
-                CudaStorageSlice::F8E4M3(out)
-            }
-            DType::I16 | DType::I32 => {
-                return Err(CudaError::InternalError("i16,i32 dtypes are not supported").into())
-            }
-            DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
-                return Err(
-                    CudaError::InternalError("Dummy types not supported in CUDA backend").into(),
-                )
-            }
-        };
-        Ok(Self {
-            slice,
-            device: dev.clone(),
-        })
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { self.device().alloc_uninit(layout.shape(), dtype)? };
+        self.to_dtype_into(layout, &mut out)?;
+        Ok(out)
     }
 
     fn affine(&self, layout: &Layout, mul: f64, add: f64) -> Result<Self> {
         let device = self.device().clone();
-        let slice = Affine(mul, add).map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { device.alloc_uninit(layout.shape(), self.dtype())? };
+        Affine(mul, add).map(&self.slice, &device, layout, &mut out.slice)?;
+        Ok(out)
     }
 
     fn powf(&self, layout: &Layout, e: f64) -> Result<Self> {
         let device = self.device().clone();
-        let slice = Powf(e).map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { device.alloc_uninit(layout.shape(), self.dtype())? };
+        Powf(e).map(&self.slice, &device, layout, &mut out.slice)?;
+        Ok(out)
     }
 
     fn elu(&self, layout: &Layout, alpha: f64) -> Result<Self> {
         let device = self.device().clone();
-        let slice = Elu(alpha).map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { device.alloc_uninit(layout.shape(), self.dtype())? };
+        Elu(alpha).map(&self.slice, &device, layout, &mut out.slice)?;
+        Ok(out)
     }
 
     fn reduce_op(&self, op: ReduceOp, layout: &Layout, sum_dims: &[usize]) -> Result<Self> {
         let device = self.device().clone();
-        let slice = FastReduce(sum_dims, op).map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        let dst_dims: Vec<usize> = layout
+            .dims()
+            .iter()
+            .enumerate()
+            .filter(|(dim, _)| !sum_dims.contains(dim))
+            .map(|(_, &d)| d)
+            .collect();
+        let dst_dtype = if matches!(op, ReduceOp::ArgMin | ReduceOp::ArgMax) {
+            DType::U32
+        } else {
+            self.dtype()
+        };
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { device.alloc_uninit(&crate::Shape::from(dst_dims), dst_dtype)? };
+        FastReduce(sum_dims, op).map(&self.slice, &device, layout, &mut out)?;
+        Ok(out)
     }
 
     fn cmp(&self, op: CmpOp, rhs: &Self, lhs_l: &Layout, rhs_l: &Layout) -> Result<Self> {
         let device = self.device().clone();
-        let slice = Cmp(op).map(&self.slice, lhs_l, &rhs.slice, rhs_l, &device)?;
-        Ok(Self { slice, device })
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { device.alloc_uninit(lhs_l.shape(), DType::U8)? };
+        Cmp(op).map(&self.slice, lhs_l, &rhs.slice, rhs_l, &device, &mut out)?;
+        Ok(out)
     }
 
     fn unary_impl<U: UnaryOpT>(&self, layout: &Layout) -> Result<Self> {
@@ -1783,8 +1814,10 @@ impl BackendStorage for CudaStorage {
         f_l: &Layout,
     ) -> Result<Self> {
         let device = self.device().clone();
-        let slice = WhereCond(self, layout).map(&t.slice, t_l, &f.slice, f_l, &device)?;
-        Ok(Self { slice, device })
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { device.alloc_uninit(layout.shape(), t.dtype())? };
+        WhereCond(self, layout).map(&t.slice, t_l, &f.slice, f_l, &device, &mut out.slice)?;
+        Ok(out)
     }
 
     #[cfg(not(feature = "cudnn"))]
@@ -2166,13 +2199,18 @@ impl BackendStorage for CudaStorage {
 
     fn index_select(&self, ids: &Self, l: &Layout, ids_l: &Layout, dim: usize) -> Result<Self> {
         let device = self.device().clone();
-        let slice = IndexSelect(ids, ids_l, dim).map(&self.slice, &device, l)?;
-        Ok(Self { slice, device })
+        let op = IndexSelect(ids, ids_l, dim);
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { device.alloc_uninit(&op.out_shape(l), self.dtype())? };
+        op.map(&self.slice, &device, l, &mut out.slice)?;
+        Ok(out)
     }
     fn gather(&self, l: &Layout, ids: &Self, ids_l: &Layout, dim: usize) -> Result<Self> {
         let device = self.device().clone();
-        let slice = Gather(ids, ids_l, dim).map(&self.slice, &device, l)?;
-        Ok(Self { slice, device })
+        // SAFETY: Set later by running the kernel.
+        let mut out = unsafe { device.alloc_uninit(ids_l.shape(), self.dtype())? };
+        Gather(ids, ids_l, dim).map(&self.slice, &device, l, &mut out.slice)?;
+        Ok(out)
     }
     fn scatter_set(
         &mut self,
@@ -2221,53 +2259,11 @@ impl BackendStorage for CudaStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
-        let elem_count = b * m * n;
-        let dev = &self.device;
-        let slice = match (&self.slice, &rhs.slice) {
-            (CudaStorageSlice::BF16(lhs), CudaStorageSlice::BF16(rhs)) => {
-                let lhs = &lhs.slice(lhs_l.start_offset()..);
-                let rhs = &rhs.slice(rhs_l.start_offset()..);
-                let cfg = gemm_config(bf16::ONE, bf16::ZERO, (b, m, n, k), lhs_l, rhs_l)?;
-                let mut out = unsafe { dev.alloc::<bf16>(elem_count)? };
-                unsafe { gemm_strided_batched_bf16(&self.device.blas, cfg, rhs, lhs, &mut out) }
-                    .w()?;
-                CudaStorageSlice::BF16(out)
-            }
-            (CudaStorageSlice::F16(lhs), CudaStorageSlice::F16(rhs)) => {
-                let lhs = &lhs.slice(lhs_l.start_offset()..);
-                let rhs = &rhs.slice(rhs_l.start_offset()..);
-                let cfg = gemm_config(f16::ONE, f16::ZERO, (b, m, n, k), lhs_l, rhs_l)?;
-                let mut out = unsafe { dev.alloc::<f16>(elem_count)? };
-                unsafe { gemm_strided_batched_f16(&self.device.blas, cfg, rhs, lhs, &mut out) }
-                    .w()?;
-                CudaStorageSlice::F16(out)
-            }
-            (CudaStorageSlice::F32(lhs), CudaStorageSlice::F32(rhs)) => {
-                let lhs = &lhs.slice(lhs_l.start_offset()..);
-                let rhs = &rhs.slice(rhs_l.start_offset()..);
-                let cfg = gemm_config(1., 0., (b, m, n, k), lhs_l, rhs_l)?;
-                let mut out = unsafe { dev.alloc::<f32>(elem_count)? };
-                unsafe { gemm_strided_batched_f32(&self.device.blas, cfg, rhs, lhs, &mut out) }
-                    .w()?;
-                CudaStorageSlice::F32(out)
-            }
-            (CudaStorageSlice::F64(lhs), CudaStorageSlice::F64(rhs)) => {
-                let lhs = &lhs.slice(lhs_l.start_offset()..);
-                let rhs = &rhs.slice(rhs_l.start_offset()..);
-                let cfg = gemm_config(1., 0., (b, m, n, k), lhs_l, rhs_l)?;
-                let mut out = unsafe { dev.alloc::<f64>(elem_count)? };
-                unsafe {
-                    self.device
-                        .blas
-                        .gemm_strided_batched(cfg, rhs, lhs, &mut out)
-                }
-                .w()?;
-                CudaStorageSlice::F64(out)
-            }
-            _ => Err(CudaError::InternalError("dtype mismatch in matmul op"))?,
-        };
-        let device = dev.clone();
-        Ok(Self { slice, device })
+        let shape = crate::Shape::from((b, m, n));
+        // SAFETY: Set later by running the gemm.
+        let mut out = unsafe { self.device().alloc_uninit(&shape, self.dtype())? };
+        self.matmul_into(rhs, (b, m, n, k), lhs_l, rhs_l, &mut out)?;
+        Ok(out)
     }
 
     fn copy2d(

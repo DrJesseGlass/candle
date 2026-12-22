@@ -1,9 +1,12 @@
 //! Lazy graph execution on CUDA.
 //!
 //! Buffers are untyped byte allocations so that the memory planner can reuse them across
-//! dtypes. Kernels see them through borrowed, typed `CudaStorage` views.
+//! dtypes. Kernels see them through borrowed, typed `CudaStorage` views. Ops with an `into`
+//! form write straight into the planned buffer of their node; the rest run the eager kernel
+//! and copy the result in.
 use super::{
-    BinaryKernel, CudaDevice, CudaStorage, CudaStorageSlice, Map1, Map2, UnaryKernel, WrapErr,
+    BinaryKernel, CudaDevice, CudaStorage, CudaStorageSlice, Map1AnyInto, Map1Into, Map2AnyInto,
+    Map2InPlace, Map2Into, UnaryKernel, WrapErr,
 };
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::lazy::custom::{CustomOp, LazyCustomFn, LazyCustomOp};
@@ -201,8 +204,8 @@ fn slice_ptr_and_bytes(slice: &CudaStorageSlice, device: &CudaDevice) -> (u64, u
     }
 }
 
-/// Copies the contents of an eagerly computed `src` into the planned `dst` buffer.
-// TODO: Have kernels write into `dst` directly instead.
+/// Copies the contents of an eagerly computed `src` into the planned `dst` buffer, for ops
+/// that have no `into` form yet (conv, pool, upsample, rand and custom ops).
 fn copy_into(device: &CudaDevice, src: &CudaStorage, dst: &LazyCudaBuffer) -> Result<()> {
     let (src_ptr, src_bytes) = slice_ptr_and_bytes(&src.slice, device);
     if src_bytes > dst.len_bytes() {
@@ -326,6 +329,18 @@ impl LazyCudaDevice {
     ) -> Result<BorrowedStorage<'a>> {
         let buffer = allocator.get(node.buffer_id())?;
         self.borrow(buffer, node.dtype())
+    }
+
+    /// Views the buffer of `current` as a `CudaStorage` of its dtype holding exactly the
+    /// elements its op produces, for kernels that write their output directly.
+    fn dst<'a>(
+        &self,
+        allocator: &'a LazyCudaAllocator,
+        current: &LazyStorage,
+    ) -> Result<BorrowedStorage<'a>> {
+        let buffer = allocator.get(current.buffer_id())?;
+        let len = current.producer_layout().shape().elem_count();
+        borrow_storage(&self.device, buffer, current.dtype(), Some(len))
     }
 }
 
@@ -615,21 +630,51 @@ impl LazyBackend for LazyCudaDevice {
             }
             Affine(a) => {
                 let src = self.src(allocator, &a.src)?;
-                Some(src.affine(current.producer_layout(), a.mul, a.add)?)
+                let mut dst = self.dst(allocator, current)?;
+                super::Affine(a.mul, a.add).map(
+                    &src.slice,
+                    &self.device,
+                    current.producer_layout(),
+                    &mut dst.as_mut().slice,
+                )?;
+                None
             }
             Powf(op) => {
                 let src = self.src(allocator, op.src())?;
-                Some(src.powf(op.src().layout(), op.exp())?)
+                let mut dst = self.dst(allocator, current)?;
+                super::Powf(op.exp()).map(
+                    &src.slice,
+                    &self.device,
+                    op.src().layout(),
+                    &mut dst.as_mut().slice,
+                )?;
+                None
             }
             Elu(op) => {
                 let src = self.src(allocator, op.src())?;
-                Some(src.elu(op.src().layout(), op.alpha())?)
+                let mut dst = self.dst(allocator, current)?;
+                super::Elu(op.alpha()).map(
+                    &src.slice,
+                    &self.device,
+                    op.src().layout(),
+                    &mut dst.as_mut().slice,
+                )?;
+                None
             }
             Cmp(op) => {
                 let srcs = op.srcs();
                 let lhs = self.src(allocator, srcs[0])?;
                 let rhs = self.src(allocator, srcs[1])?;
-                Some(lhs.cmp(op.op(), &rhs, op.lhs_l(), op.rhs_l())?)
+                let mut dst = self.dst(allocator, current)?;
+                super::Cmp(op.op()).map(
+                    &lhs.slice,
+                    op.lhs_l(),
+                    &rhs.slice,
+                    op.rhs_l(),
+                    &self.device,
+                    dst.as_mut(),
+                )?;
+                None
             }
             Conv1D(op) => {
                 let src = self.src(allocator, op.src())?;
@@ -701,7 +746,14 @@ impl LazyBackend for LazyCudaDevice {
             Gather(op) => {
                 let src = self.src(allocator, op.src())?;
                 let ids = self.src(allocator, op.ids())?;
-                Some(src.gather(op.src().layout(), &ids, op.ids().layout(), op.dim())?)
+                let mut dst = self.dst(allocator, current)?;
+                super::Gather(&ids, op.ids().layout(), op.dim()).map(
+                    &src.slice,
+                    &self.device,
+                    op.src().layout(),
+                    &mut dst.as_mut().slice,
+                )?;
+                None
             }
             Scatter(op) => {
                 let mut dst = self.src(allocator, current)?;
@@ -731,14 +783,19 @@ impl LazyBackend for LazyCudaDevice {
                 let src = self.src(allocator, op.src())?;
                 let ids = self.src(allocator, op.ids())?;
                 let add = self.src(allocator, op.add())?;
-                Some(src.index_add(
-                    op.src().layout(),
-                    &ids,
-                    op.ids().layout(),
-                    &add,
+                let mut dst = self.dst(allocator, current)?;
+                // The result starts as a contiguous copy of the source, then the rows are
+                // added in place.
+                let src_l = op.src().layout();
+                src.copy_strided_src(dst.as_mut(), 0, src_l)?;
+                super::IndexAdd(&ids, op.ids().layout(), op.dim()).map(
+                    &mut dst.as_mut().slice,
+                    &Layout::contiguous(src_l.shape()),
+                    &add.slice,
                     op.add().layout(),
-                    op.dim(),
-                )?)
+                    &self.device,
+                )?;
+                None
             }
             Rand(op) => {
                 // curand only fills f32 and f64; half types are drawn in f32 and converted.
@@ -761,36 +818,38 @@ impl LazyBackend for LazyCudaDevice {
                     out.to_dtype(&Layout::contiguous(op.shape()), dtype)?
                 })
             }
-            ToDType(op) => {
-                let src = op.srcs()[0];
-                let src_storage = self.src(allocator, src)?;
-                Some(src_storage.to_dtype(current.producer_layout(), op.dtype)?)
+            ToDType(_) => {
+                let src = self.src(allocator, current.srcs()[0])?;
+                let mut dst = self.dst(allocator, current)?;
+                src.to_dtype_into(current.producer_layout(), dst.as_mut())?;
+                None
             }
             Unary(op) => {
                 let src = op.srcs()[0];
                 let src_storage = self.src(allocator, src)?;
-                let slice =
-                    UnaryKernel(op.op()).map(&src_storage.slice, &self.device, src.layout())?;
-                Some(CudaStorage {
-                    slice,
-                    device: self.device.clone(),
-                })
+                let mut dst = self.dst(allocator, current)?;
+                UnaryKernel(op.op()).map(
+                    &src_storage.slice,
+                    &self.device,
+                    src.layout(),
+                    &mut dst.as_mut().slice,
+                )?;
+                None
             }
             Binary(op) => {
                 let srcs = op.srcs();
                 let lhs = self.src(allocator, srcs[0])?;
                 let rhs = self.src(allocator, srcs[1])?;
-                let slice = BinaryKernel(op.op()).map(
+                let mut dst = self.dst(allocator, current)?;
+                BinaryKernel(op.op()).map(
                     &lhs.slice,
                     op.lhs_l(),
                     &rhs.slice,
                     op.rhs_l(),
                     &self.device,
+                    &mut dst.as_mut().slice,
                 )?;
-                Some(CudaStorage {
-                    slice,
-                    device: self.device.clone(),
-                })
+                None
             }
             Reduce(reduce) => {
                 // The reduction layout holds the kept dims followed by the reduced ones, with
@@ -804,26 +863,51 @@ impl LazyBackend for LazyCudaDevice {
                 let rank = layout.dims().len();
                 let reduce_dims: Vec<usize> = (rank - reduce.dims().len()..rank).collect();
                 let src = self.src(allocator, reduce.src())?;
-                Some(src.reduce_op(*reduce.op(), &layout, &reduce_dims)?)
+                let mut dst = self.dst(allocator, current)?;
+                super::FastReduce(&reduce_dims, *reduce.op()).map(
+                    &src.slice,
+                    &self.device,
+                    &layout,
+                    dst.as_mut(),
+                )?;
+                None
             }
             WhereCond(wc) => {
                 let srcs = wc.srcs();
-                let src = self.src(allocator, srcs[0])?;
+                let cond = self.src(allocator, srcs[0])?;
                 let t = self.src(allocator, srcs[1])?;
                 let f = self.src(allocator, srcs[2])?;
-                Some(src.where_cond(wc.src_l(), &t, wc.t_l(), &f, wc.f_l())?)
+                let mut dst = self.dst(allocator, current)?;
+                super::WhereCond(&cond, wc.src_l()).map(
+                    &t.slice,
+                    wc.t_l(),
+                    &f.slice,
+                    wc.f_l(),
+                    &self.device,
+                    &mut dst.as_mut().slice,
+                )?;
+                None
             }
             IndexSelect(is) => {
                 let srcs = is.srcs();
                 let src = self.src(allocator, srcs[0])?;
                 let ids = self.src(allocator, srcs[1])?;
-                Some(src.index_select(&ids, is.src_l(), is.ids_l(), is.dim())?)
+                let mut dst = self.dst(allocator, current)?;
+                super::IndexSelect(&ids, is.ids_l(), is.dim()).map(
+                    &src.slice,
+                    &self.device,
+                    is.src_l(),
+                    &mut dst.as_mut().slice,
+                )?;
+                None
             }
             Matmul(op) => {
                 let srcs = op.srcs();
                 let lhs = self.src(allocator, srcs[0])?;
                 let rhs = self.src(allocator, srcs[1])?;
-                Some(lhs.matmul(&rhs, op.dims(), op.lhs_l(), op.rhs_l())?)
+                let mut dst = self.dst(allocator, current)?;
+                lhs.matmul_into(&rhs, op.dims(), op.lhs_l(), op.rhs_l(), dst.as_mut())?;
+                None
             }
             CopyStridedSrc(copy_strided_src) => {
                 let mut dst = self.src(allocator, current)?;

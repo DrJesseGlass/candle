@@ -2566,6 +2566,48 @@ mod tests {
     }
 
     #[test]
+    fn lazy_direct_write_views() -> Result<()> {
+        // Kernels with an `into` form write straight into the planned buffer of their node.
+        // Run them on transposed and narrowed inputs, where the output has fewer elements
+        // than the source spans, and with outputs of a different dtype than the input.
+        lazy_vs_eager(|device| {
+            let x = Tensor::arange(0f32, 12., device)?.reshape((3, 4))?;
+            let xt = x.t()?;
+            let n = x.narrow(0, 1, 2)?;
+            let row = Tensor::from_slice(&[1f32, 2., 3.], (3,), device)?;
+            let affine = xt.affine(2., 1.)?;
+            let cast = n.to_dtype(DType::F64)?.to_dtype(DType::F32)?;
+            let unary = xt.exp()?;
+            let binary = xt.broadcast_add(&row)?;
+            let mm = xt.matmul(&x)?;
+            let sum = n.sum_keepdim(1)?;
+            let argmax = xt.argmax_keepdim(1)?.to_dtype(DType::F32)?;
+            let cmp = n.ge(&x.narrow(0, 0, 2)?)?.to_dtype(DType::F32)?;
+            let wc = n.gt(5.)?.where_cond(&n, &n.neg()?)?;
+            let ids = Tensor::new(&[2u32, 0, 1, 0], device)?;
+            let is = xt.contiguous()?.index_select(&ids.narrow(0, 1, 2)?, 0)?;
+            let gather_ids = Tensor::new(&[[0u32, 3], [1, 2]], device)?;
+            let gathered = n.contiguous()?.gather(&gather_ids, 1)?;
+            Tensor::cat(
+                &[
+                    affine.flatten_all()?,
+                    cast.flatten_all()?,
+                    unary.flatten_all()?,
+                    binary.flatten_all()?,
+                    mm.flatten_all()?,
+                    sum.flatten_all()?,
+                    argmax.flatten_all()?,
+                    cmp.flatten_all()?,
+                    wc.flatten_all()?,
+                    is.flatten_all()?,
+                    gathered.flatten_all()?,
+                ],
+                0,
+            )
+        })
+    }
+
+    #[test]
     fn lazy_rand() -> Result<()> {
         let device = Device::Lazy(LazyDevice::new(0)?);
         device.set_seed(42)?;

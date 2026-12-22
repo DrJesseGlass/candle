@@ -410,9 +410,12 @@ impl BackendDevice for CudaDevice {
         let slice = if lo == 0. && up == 1.0 {
             slice
         } else {
-            use super::utils::Map1;
+            use super::utils::Map1Into;
             let layout = Layout::contiguous(shape);
-            super::Affine(up - lo, lo).map(&slice, self, &layout)?
+            // SAFETY: Set later by running the kernel.
+            let mut out = unsafe { self.alloc_uninit(shape, dtype)? };
+            super::Affine(up - lo, lo).map(&slice, self, &layout, &mut out.slice)?;
+            out.slice
         };
         Ok(CudaStorage {
             slice,
