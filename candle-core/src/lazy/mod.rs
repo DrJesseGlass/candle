@@ -850,11 +850,17 @@ pub trait LazyBackend {
     fn inner_precision(op: &Op) -> Option<DType>;
 
     /// Hash key of graph.
-    /// Hashing Op variant discriminants so the key is stable even
-    /// as tensor shapes grow between tokens.
+    /// Hashes the op variant at each position, the positions each op reads and which
+    /// nodes the caller holds, so the key is stable as tensor shapes grow between tokens
+    /// but changes whenever the memory plan would.
     /// This lets us cache plans and optimizations.
     #[inline(always)]
     fn graph_key(graph: &[&LazyStorage]) -> u64 {
+        let positions: HashMap<NodeId, usize> = graph
+            .iter()
+            .enumerate()
+            .map(|(i, node)| (node.id(), i))
+            .collect();
         let mut h = (graph.len() as u64).wrapping_mul(0x9e3779b97f4a7c15_u64);
         for (i, node) in graph.iter().enumerate() {
             let disc: u64 = match node.op() {
@@ -884,6 +890,15 @@ pub trait LazyBackend {
             h ^= disc
                 .wrapping_mul(0x9e3779b97f4a7c15_u64)
                 .wrapping_add(i as u64);
+            // Buffer lifetimes, and so the plan, depend on which positions each op reads.
+            for src in node.op().srcs() {
+                let pos = positions.get(&src.id()).copied().unwrap_or(usize::MAX) as u64;
+                h = h.rotate_left(5) ^ pos.wrapping_mul(0xff51afd7ed558ccd_u64);
+            }
+            // Held nodes get a dedicated buffer, see `get_pinned_buffers`.
+            if node.is_externally_held() {
+                h = h.rotate_left(7) ^ (i as u64).wrapping_mul(0xc4ceb9fe1a85ec53_u64);
+            }
         }
         h
     }
