@@ -2608,6 +2608,27 @@ mod tests {
     }
 
     #[test]
+    fn lazy_index_add_narrowed() -> Result<()> {
+        // index_add on a narrowed tensor: the lazy op copies the source into its own buffer
+        // and must index that copy from offset zero. The CPU device is the reference, as the
+        // eager CUDA path used to slice the copy with the source's offset.
+        run_cmp(
+            |device| {
+                let x = Tensor::arange(0f32, 12., device)?.reshape((3, 4))?;
+                let n = x.narrow(0, 1, 2)?;
+                let ids = Tensor::new(&[1u32, 0, 1], device)?;
+                let src = Tensor::ones((3, 4), DType::F32, device)?;
+                n.index_add(&ids, &src, 0)
+            },
+            &[
+                &Device::Lazy(LazyDevice::new(0)?),
+                &reference_device()?,
+                &Device::Cpu,
+            ],
+        )
+    }
+
+    #[test]
     fn lazy_rand() -> Result<()> {
         let device = Device::Lazy(LazyDevice::new(0)?);
         device.set_seed(42)?;

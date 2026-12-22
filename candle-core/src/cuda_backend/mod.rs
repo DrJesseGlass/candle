@@ -2248,7 +2248,10 @@ impl BackendStorage for CudaStorage {
         let device = self.device().clone();
         let mut acc = unsafe { device.alloc_uninit(l.shape(), self.dtype())? };
         self.copy_strided_src(&mut acc, 0, l)?;
-        IndexAdd(ids, ids_l, dim).map(&mut acc.slice, l, &src.slice, src_l, &device)?;
+        // The accumulator is a fresh contiguous copy, so it is indexed with its own layout
+        // rather than the (possibly offset) layout of `self`.
+        let acc_l = Layout::contiguous(l.shape());
+        IndexAdd(ids, ids_l, dim).map(&mut acc.slice, &acc_l, &src.slice, src_l, &device)?;
         Ok(acc)
     }
 
