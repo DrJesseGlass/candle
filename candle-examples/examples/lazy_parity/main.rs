@@ -52,6 +52,17 @@ struct Args {
     /// Largest absolute difference accepted between the two devices.
     #[arg(long, default_value = "1e-3")]
     tolerance: f32,
+
+    /// Run a single device and report its timing only, for profiling.
+    #[arg(long, value_enum, default_value_t = Only::Both)]
+    only: Only,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Only {
+    Both,
+    Eager,
+    Lazy,
 }
 
 enum Model {
@@ -163,6 +174,18 @@ fn main() -> Result<()> {
 
     let eager = eager_device(args.ordinal)?;
     let lazy = Device::new_lazy(args.ordinal)?;
+
+    let single = match args.only {
+        Only::Both => None,
+        Only::Eager => Some(("eager", &eager)),
+        Only::Lazy => Some(("lazy", &lazy)),
+    };
+    if let Some((name, device)) = single {
+        let (_, dims, ms) = run(&args, &files, &tokenizer, device)?;
+        println!("output: {dims:?}");
+        println!("{name}: {ms:.1} ms per forward ({} passes)", args.n);
+        return Ok(());
+    }
 
     let (eager_vals, eager_dims, eager_ms) = run(&args, &files, &tokenizer, &eager)?;
     let (lazy_vals, lazy_dims, lazy_ms) = run(&args, &files, &tokenizer, &lazy)?;
