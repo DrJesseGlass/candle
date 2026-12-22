@@ -310,6 +310,20 @@ impl LazyStorage {
         self.op.store(Op::ConstSet(s));
     }
 
+    /// The value this node holds before an in-place write, as a node of its own that the
+    /// write copies in first. `None` when the buffer holds nothing yet.
+    fn current_value(&self) -> Option<LazyStorage> {
+        match self.op() {
+            Op::Uninit => None,
+            op => Some(LazyStorage::new(
+                op.clone(),
+                &Layout::contiguous(self.producer_layout().shape()),
+                self.dtype,
+                self.lazy_device.clone(),
+            )),
+        }
+    }
+
     /// `Arc` friendly `copy_strided_src`
     pub(crate) fn copy_strided_src_into(
         &self,
@@ -323,7 +337,17 @@ impl LazyStorage {
             copies.add(src_copy, dst_offset);
             Op::CopyStridedSrc(copies)
         } else {
-            Op::CopyStridedSrc(CopyStridedSrc::new(src_copy, dst_offset))
+            // A partial write: whatever the buffer held (a fill, an evaluated value, a
+            // pending op) is copied in whole before the new slice.
+            let copies = match self.current_value() {
+                Some(previous) => {
+                    let mut copies = CopyStridedSrc::new(previous, 0);
+                    copies.add(src_copy, dst_offset);
+                    copies
+                }
+                None => CopyStridedSrc::new(src_copy, dst_offset),
+            };
+            Op::CopyStridedSrc(copies)
         };
         self.set_op(new_op);
     }
@@ -345,7 +369,15 @@ impl LazyStorage {
             copies.add(copy);
             Op::Copy2D(copies)
         } else {
-            Op::Copy2D(Copy2D::new(vec![copy]))
+            // See `copy_strided_src_into`: the previous value is copied in as one row.
+            let copies = match self.current_value() {
+                Some(previous) => {
+                    let n = previous.shape().elem_count();
+                    vec![SingleCopy2D::new(previous, 1, n, n, n, 0, 0), copy]
+                }
+                None => vec![copy],
+            };
+            Op::Copy2D(Copy2D::new(copies))
         };
         self.set_op(new_op);
     }
