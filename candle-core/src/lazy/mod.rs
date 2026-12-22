@@ -1098,8 +1098,9 @@ impl BackendStorage for LazyStorage {
         let dst_shape = Shape::from(dst_dims);
         let dst_layout = Layout::contiguous(dst_shape);
 
+        // The op keeps the view it reduces, so backends see the view's start offset.
         let op = Op::Reduce(Reduce::new(
-            self.clone(),
+            LazyStorage::copy(self, l),
             reduce,
             reduce_dims.to_vec(),
             reduction_layout.clone(),
