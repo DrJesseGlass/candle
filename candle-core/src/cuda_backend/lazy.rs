@@ -15,6 +15,7 @@ use crate::lazy::{
 use crate::{CpuStorage, DType, Layout, Result, Shape};
 use cudarc::driver::{CudaSlice, DevicePtr};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -36,26 +37,35 @@ impl LazyCudaBuffer {
 }
 
 /// A `CudaStorage` aliasing memory owned by a `LazyCudaBuffer`.
-/// The typed slice is leaked on drop so the memory is never freed twice.
-pub struct BorrowedStorage(ManuallyDrop<CudaStorage>);
+///
+/// The view cannot outlive the buffer it borrows, and the typed slice is leaked on drop so
+/// the memory is never freed twice. It is crate-private: replacing the inner storage would
+/// drop the alias and free the buffer, so the only mutable access is `as_mut`, which hands
+/// the storage to the in-place copy kernels.
+pub(crate) struct BorrowedStorage<'a> {
+    storage: ManuallyDrop<CudaStorage>,
+    buffer: PhantomData<&'a LazyCudaBuffer>,
+}
 
-impl std::ops::Deref for BorrowedStorage {
+impl BorrowedStorage<'_> {
+    /// Mutable access for in-place kernels (`copy_strided_src`, `copy2d`, `const_set`).
+    /// Callers must not replace the storage itself.
+    fn as_mut(&mut self) -> &mut CudaStorage {
+        &mut self.storage
+    }
+}
+
+impl std::ops::Deref for BorrowedStorage<'_> {
     type Target = CudaStorage;
     fn deref(&self) -> &CudaStorage {
-        &self.0
+        &self.storage
     }
 }
 
-impl std::ops::DerefMut for BorrowedStorage {
-    fn deref_mut(&mut self) -> &mut CudaStorage {
-        &mut self.0
-    }
-}
-
-impl Drop for BorrowedStorage {
+impl Drop for BorrowedStorage<'_> {
     fn drop(&mut self) {
         // SAFETY: the storage is not used again after this point.
-        let storage = unsafe { ManuallyDrop::take(&mut self.0) };
+        let storage = unsafe { ManuallyDrop::take(&mut self.storage) };
         match storage.slice {
             CudaStorageSlice::U8(s)
             | CudaStorageSlice::F6E2M3(s)
@@ -95,11 +105,47 @@ impl Drop for BorrowedStorage {
     }
 }
 
-/// Views `buffer` as a `CudaStorage` of `dtype`, covering the whole buffer.
-fn borrow_storage(device: &CudaDevice, buffer: &LazyCudaBuffer, dtype: DType) -> BorrowedStorage {
+/// Number of `dtype` elements that fit in `bytes`. Sub-byte dtypes are stored as `u8`.
+fn elems_in(bytes: usize, dtype: DType) -> usize {
+    match dtype.size_in_bytes() {
+        0 => bytes,
+        size => bytes / size,
+    }
+}
+
+/// Number of elements a `CudaStorage` must hold for `layout` to be in bounds.
+fn storage_len(layout: &Layout) -> usize {
+    if layout.shape().elem_count() == 0 {
+        return 0;
+    }
+    let span: usize = layout
+        .dims()
+        .iter()
+        .zip(layout.stride())
+        .map(|(d, s)| (d - 1) * s)
+        .sum();
+    layout.start_offset() + span + 1
+}
+
+/// Views `buffer` as a `CudaStorage` of `dtype` holding `len` elements, or the whole buffer
+/// when `len` is `None`.
+fn borrow_storage<'a>(
+    device: &CudaDevice,
+    buffer: &'a LazyCudaBuffer,
+    dtype: DType,
+    len: Option<usize>,
+) -> Result<BorrowedStorage<'a>> {
     let stream = device.cuda_stream();
     let (ptr, _guard) = buffer.0.device_ptr(&stream);
-    let len = buffer.len_bytes() / dtype.size_in_bytes();
+    let capacity = elems_in(buffer.len_bytes(), dtype);
+    let len = match len {
+        None => capacity,
+        Some(len) if len <= capacity => len,
+        Some(len) => crate::bail!(
+            "lazy cuda: view of {len} {dtype:?} elements exceeds buffer of {} bytes",
+            buffer.len_bytes()
+        ),
+    };
     // SAFETY: `ptr` points to at least `len` elements of `dtype`, and the alias is leaked
     // rather than freed when dropped.
     let slice = unsafe {
@@ -120,10 +166,13 @@ fn borrow_storage(device: &CudaDevice, buffer: &LazyCudaBuffer, dtype: DType) ->
             DType::F8E8M0 => CudaStorageSlice::F8E8M0(stream.upgrade_device_ptr(ptr, len)),
         }
     };
-    BorrowedStorage(ManuallyDrop::new(CudaStorage {
-        slice,
-        device: device.clone(),
-    }))
+    Ok(BorrowedStorage {
+        storage: ManuallyDrop::new(CudaStorage {
+            slice,
+            device: device.clone(),
+        }),
+        buffer: PhantomData,
+    })
 }
 
 fn slice_ptr_and_bytes(slice: &CudaStorageSlice, device: &CudaDevice) -> (u64, usize) {
@@ -207,9 +256,19 @@ impl LazyCudaDevice {
         Ok(LazyCudaBuffer(Arc::new(slice)))
     }
 
-    /// Views a buffer as a `CudaStorage` of `dtype`.
-    pub fn borrow(&self, buffer: &LazyCudaBuffer, dtype: DType) -> BorrowedStorage {
-        borrow_storage(&self.device, buffer, dtype)
+    /// Views the whole of `buffer` as a `CudaStorage` of `dtype`.
+    fn borrow<'a>(&self, buffer: &'a LazyCudaBuffer, dtype: DType) -> Result<BorrowedStorage<'a>> {
+        borrow_storage(&self.device, buffer, dtype, None)
+    }
+
+    /// Views `buffer` as a `CudaStorage` of `dtype` just large enough for `layout`.
+    fn borrow_for<'a>(
+        &self,
+        buffer: &'a LazyCudaBuffer,
+        dtype: DType,
+        layout: &Layout,
+    ) -> Result<BorrowedStorage<'a>> {
+        borrow_storage(&self.device, buffer, dtype, Some(storage_len(layout)))
     }
 
     fn eval_const(
@@ -220,8 +279,11 @@ impl LazyCudaDevice {
     ) -> Result<()> {
         let dst = allocator.get(buffer_id)?;
         let src_bytes = s.data_u8();
-        let mut dst = self.borrow(dst, DType::U8);
-        let CudaStorageSlice::U8(dst) = &mut dst.slice else {
+        if src_bytes.is_empty() {
+            return Ok(());
+        }
+        let mut dst = self.borrow(dst, DType::U8)?;
+        let CudaStorageSlice::U8(dst) = &mut dst.as_mut().slice else {
             unreachable!()
         };
         let mut dst = dst.slice_mut(..src_bytes.len());
@@ -239,9 +301,13 @@ impl LazyCudaDevice {
         copy_into(&self.device, out, dst)
     }
 
-    fn src(&self, allocator: &LazyCudaAllocator, node: &LazyStorage) -> Result<BorrowedStorage> {
+    fn src<'a>(
+        &self,
+        allocator: &'a LazyCudaAllocator,
+        node: &LazyStorage,
+    ) -> Result<BorrowedStorage<'a>> {
         let buffer = allocator.get(node.buffer_id())?;
-        Ok(self.borrow(buffer, node.dtype()))
+        self.borrow(buffer, node.dtype())
     }
 }
 
@@ -267,7 +333,7 @@ pub fn get_lazy_cuda_device(ordinal: usize) -> Result<LazyCudaDevice> {
 pub fn to_cpu_storage(storage: &LazyStorage) -> Result<CpuStorage> {
     let device = get_lazy_cuda_device(storage.device().ordinal())?;
     let buffer = storage.execute(device.clone())?;
-    let result = device.borrow(&buffer, storage.dtype());
+    let result = device.borrow(&buffer, storage.dtype())?;
     result.to_cpu_storage()
 }
 
@@ -381,10 +447,11 @@ impl LazyCustomFn<LazyCudaBuffer> for InlineCustomOp {
         input: &[(&LazyCudaBuffer, &Layout, DType)],
         dst: &LazyCudaBuffer,
     ) -> Result<()> {
+        // Each argument sees a view sized to its layout, not the whole shared buffer.
         let args: Vec<_> = input
             .iter()
-            .map(|(b, l, d)| (self.device.borrow(b, *d), *l))
-            .collect();
+            .map(|(b, l, d)| Ok((self.device.borrow_for(b, *d, l)?, *l)))
+            .collect::<Result<_>>()?;
         let (out, _shape) = match (&self.op, args.as_slice()) {
             (CustomOp::One(op), [(a, a_l)]) => op.cuda_fwd(a, a_l)?,
             (CustomOp::Two(op), [(a, a_l), (b, b_l)]) => op.cuda_fwd(a, a_l, b, b_l)?,
@@ -565,19 +632,8 @@ impl LazyBackend for LazyCudaDevice {
             }
             ToDType(op) => {
                 let src = op.srcs()[0];
-                if src.dtype() == op.dtype {
-                    // No-op cast left behind by `elide_redundant_casts_pass`.
-                    let src_buffer = allocator.get(src.buffer_id())?;
-                    let dst = allocator.get(current.buffer_id())?;
-                    if src_buffer != dst {
-                        let src = self.borrow(src_buffer, src.dtype());
-                        copy_into(&self.device, &src, dst)?;
-                    }
-                    None
-                } else {
-                    let src_storage = self.src(allocator, src)?;
-                    Some(src_storage.to_dtype(current.producer_layout(), op.dtype)?)
-                }
+                let src_storage = self.src(allocator, src)?;
+                Some(src_storage.to_dtype(current.producer_layout(), op.dtype)?)
             }
             Unary(op) => {
                 let src = op.srcs()[0];
@@ -606,12 +662,18 @@ impl LazyBackend for LazyCudaDevice {
                 })
             }
             Reduce(reduce) => {
-                // The reduction layout holds the kept dims followed by the reduced ones.
-                let layout = reduce.reduction_layout();
+                // The reduction layout holds the kept dims followed by the reduced ones, with
+                // a zero start offset; the offset of the (possibly narrowed) source applies.
+                let reduction_layout = reduce.reduction_layout();
+                let layout = Layout::new(
+                    reduction_layout.shape().clone(),
+                    reduction_layout.stride().to_vec(),
+                    reduce.src().layout().start_offset(),
+                );
                 let rank = layout.dims().len();
                 let reduce_dims: Vec<usize> = (rank - reduce.dims().len()..rank).collect();
                 let src = self.src(allocator, reduce.src())?;
-                Some(src.reduce_op(*reduce.op(), layout, &reduce_dims)?)
+                Some(src.reduce_op(*reduce.op(), &layout, &reduce_dims)?)
             }
             WhereCond(wc) => {
                 let srcs = wc.srcs();
@@ -635,17 +697,23 @@ impl LazyBackend for LazyCudaDevice {
             CopyStridedSrc(copy_strided_src) => {
                 let mut dst = self.src(allocator, current)?;
                 for copy in copy_strided_src.copies() {
+                    if copy.src.shape().elem_count() == 0 {
+                        continue;
+                    }
                     let src = self.src(allocator, &copy.src)?;
-                    src.copy_strided_src(&mut dst, copy.dst_offset, copy.src.layout())?;
+                    src.copy_strided_src(dst.as_mut(), copy.dst_offset, copy.src.layout())?;
                 }
                 None
             }
             Copy2D(op) => {
                 let mut dst = self.src(allocator, current)?;
                 for copy in op.copies() {
+                    if copy.d1() * copy.d2() == 0 {
+                        continue;
+                    }
                     let src = self.src(allocator, copy.src())?;
                     src.copy2d(
-                        &mut dst,
+                        dst.as_mut(),
                         copy.d1(),
                         copy.d2(),
                         copy.src_s(),
@@ -657,8 +725,11 @@ impl LazyBackend for LazyCudaDevice {
                 None
             }
             ConstSet(scalar) => {
-                let mut dst = self.src(allocator, current)?;
-                dst.const_set(*scalar, current.producer_layout())?;
+                let layout = current.producer_layout();
+                if layout.shape().elem_count() > 0 {
+                    let mut dst = self.src(allocator, current)?;
+                    dst.as_mut().const_set(*scalar, layout)?;
+                }
                 None
             }
             CustomOp(custom_op) => {
