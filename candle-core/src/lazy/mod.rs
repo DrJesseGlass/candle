@@ -285,6 +285,12 @@ impl LazyStorage {
         &self.buffer_id
     }
 
+    /// The shared handle behind `buffer_id`. Every copy of this node and its `Op::Resolved`
+    /// hold a clone, so a strong count of one means nothing can refer to the buffer anymore.
+    pub(crate) fn buffer_id_arc(&self) -> &Arc<BufferId> {
+        &self.buffer_id
+    }
+
     pub fn set_op(&self, op: Op) {
         self.op.store(op);
     }

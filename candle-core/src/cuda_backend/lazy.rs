@@ -17,7 +17,7 @@ use cudarc::driver::{CudaSlice, DevicePtr};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct LazyCudaBuffer(Arc<CudaSlice<u8>>);
@@ -224,16 +224,21 @@ fn copy_into(device: &CudaDevice, src: &CudaStorage, dst: &LazyCudaBuffer) -> Re
     .w()
 }
 
-type ResolvedBufferMap = HashMap<BufferId, (LazyCudaBuffer, Weak<LazyStorage>)>;
+/// Buffers of evaluated nodes, with the `BufferId` handle their nodes share. An entry stays
+/// while any node copy or `Op::Resolved` still holds the handle, so a pending graph can use a
+/// tensor the caller has dropped.
+type ResolvedBufferMap = HashMap<BufferId, (LazyCudaBuffer, Arc<BufferId>)>;
 
-/// CUDA device used to execute lazy graphs.
+type CudaCustomFn = dyn LazyCustomFn<LazyCudaBuffer>;
+
+/// CUDA device used to execute lazy graphs. One per GPU, shared by all threads.
 #[derive(Clone, Debug)]
 pub struct LazyCudaDevice {
     device: CudaDevice,
-    /// Resolved node buffer cache; entries are evicted when the owning tensor is dropped.
     resolved: Arc<Mutex<ResolvedBufferMap>>,
     /// Allocation plan cache; reused across runs with identical graph structure.
     plan_cache: Arc<Mutex<Option<CachedPlan>>>,
+    custom_ops: Arc<Mutex<HashMap<String, Box<CudaCustomFn>>>>,
 }
 
 impl LazyCudaDevice {
@@ -242,6 +247,19 @@ impl LazyCudaDevice {
             device,
             resolved: Arc::new(Mutex::new(HashMap::new())),
             plan_cache: Arc::new(Mutex::new(None)),
+            custom_ops: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Adds the buffers of already evaluated nodes in `graph` to `allocator`.
+    fn insert_resolved(&self, graph: &[&LazyStorage], allocator: &mut LazyCudaAllocator) {
+        let resolved = self.resolved.lock().unwrap();
+        for node in graph {
+            if let Op::Resolved(buf_id) = node.op() {
+                if let Some((buf, _)) = resolved.get(buf_id) {
+                    allocator.buffer_map.insert(*node.buffer_id(), buf.clone());
+                }
+            }
         }
     }
 
@@ -311,22 +329,19 @@ impl LazyCudaDevice {
     }
 }
 
-thread_local! {
-    static LAZY_CUDA_DEVICES: std::cell::RefCell<HashMap<usize, LazyCudaDevice>> =
-        std::cell::RefCell::new(HashMap::new());
-}
+static LAZY_CUDA_DEVICES: LazyLock<Mutex<HashMap<usize, LazyCudaDevice>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Per-thread `LazyCudaDevice` used when materialising lazy tensors.
+/// The `LazyCudaDevice` for `ordinal`, created on first use. Shared across threads so a
+/// tensor evaluated on one thread can be used from another.
 pub fn get_lazy_cuda_device(ordinal: usize) -> Result<LazyCudaDevice> {
-    LAZY_CUDA_DEVICES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(device) = cache.get(&ordinal) {
-            return Ok(device.clone());
-        }
-        let device = LazyCudaDevice::new(CudaDevice::new(ordinal)?);
-        cache.insert(ordinal, device.clone());
-        Ok(device)
-    })
+    let mut devices = LAZY_CUDA_DEVICES.lock().unwrap();
+    if let Some(device) = devices.get(&ordinal) {
+        return Ok(device.clone());
+    }
+    let device = LazyCudaDevice::new(CudaDevice::new(ordinal)?);
+    devices.insert(ordinal, device.clone());
+    Ok(device)
 }
 
 /// Executes `storage` on its CUDA device and copies the full result buffer to the host.
@@ -367,18 +382,9 @@ impl LazyAllocator<LazyCudaBuffer> for LazyCudaAllocator {
         } = crate::lazy::greedy_by_size(graph, pinned)?;
         self.reusage = reusage;
 
-        // Insert cached buffers for nodes already resolved in a previous pass.
-        // greedy_by_size skips these nodes, so they have no entry in `allocations`.
-        {
-            let resolved_map = self.device.resolved.lock().unwrap();
-            for node in graph {
-                if let Op::Resolved(buf_id) = node.op() {
-                    if let Some((buf, _)) = resolved_map.get(buf_id) {
-                        self.buffer_map.insert(*node.buffer_id(), buf.clone());
-                    }
-                }
-            }
-        }
+        // greedy_by_size skips resolved nodes, so they have no entry in `allocations`.
+        let device = self.device.clone();
+        device.insert_resolved(graph, self);
 
         for (buffer_id, (layout, dtype)) in allocations.into_iter() {
             self.allocate(buffer_id, layout.shape(), dtype)?;
@@ -421,14 +427,6 @@ impl LazyAllocator<LazyCudaBuffer> for LazyCudaAllocator {
     }
 }
 
-type CudaCustomFn = dyn LazyCustomFn<LazyCudaBuffer>;
-
-// Per-thread custom-op handler, matching the per-thread lazy devices.
-thread_local! {
-    static CUSTOM_OP_HANDLER: std::cell::RefCell<HashMap<String, Box<CudaCustomFn>>> =
-        std::cell::RefCell::new(HashMap::new());
-}
-
 #[derive(Clone)]
 struct InlineCustomOp {
     op: CustomOp,
@@ -465,13 +463,11 @@ impl LazyCustomFn<LazyCudaBuffer> for InlineCustomOp {
 }
 
 fn install_custom_ops(custom_ops: HashMap<String, CustomOp>, device: &LazyCudaDevice) {
-    CUSTOM_OP_HANDLER.with(|h| {
-        let mut h = h.borrow_mut();
-        for (name, op) in custom_ops.into_iter() {
-            let device = device.clone();
-            h.insert(name, Box::new(InlineCustomOp { op, device }));
-        }
-    });
+    let mut handlers = device.custom_ops.lock().unwrap();
+    for (name, op) in custom_ops.into_iter() {
+        let device = device.clone();
+        handlers.insert(name, Box::new(InlineCustomOp { op, device }));
+    }
 }
 
 impl LazyBackend for LazyCudaDevice {
@@ -524,17 +520,8 @@ impl LazyBackend for LazyCudaDevice {
                 allocator.buffer_map.insert(*node.buffer_id(), buf);
             }
 
-            {
-                // Refresh Resolved nodes (KV-cache tensors etc.) from the resolved map.
-                let resolved_map = self.resolved.lock().unwrap();
-                for node in &graph {
-                    if let Op::Resolved(buf_id) = node.op() {
-                        if let Some((buf, _)) = resolved_map.get(buf_id) {
-                            allocator.buffer_map.insert(*node.buffer_id(), buf.clone());
-                        }
-                    }
-                }
-            }
+            // Resolved nodes (KV-cache tensors etc.) keep their buffers.
+            self.insert_resolved(&graph, &mut allocator);
 
             // Allocate a fresh output buffer unless the output is already Resolved
             // (i.e. this graph has been executed before and its result is cached).
@@ -594,8 +581,9 @@ impl LazyBackend for LazyCudaDevice {
             });
         }
 
-        // Preserve externally-held buffers. node.resolve() drops the old Op,
-        // so no graph references may be accessed after this point.
+        // Keep the buffers of externally held nodes and mark the nodes resolved. resolve()
+        // drops the old Op, which owns the node's sources; the graph is in topological order,
+        // so a dropped source has already been visited.
         let buffer = allocator.get(result_node.buffer_id())?.clone();
         {
             let mut resolved_map = self.resolved.lock().unwrap();
@@ -604,14 +592,13 @@ impl LazyBackend for LazyCudaDevice {
                     continue;
                 }
                 if let Ok(buf) = allocator.get(node.buffer_id()) {
-                    let weak = node
-                        .self_weak()
-                        .expect("set_self_arc not called before run()");
-                    resolved_map.insert(*node.buffer_id(), (buf.clone(), weak));
+                    let handle = node.buffer_id_arc().clone();
+                    resolved_map.insert(*node.buffer_id(), (buf.clone(), handle));
                     node.resolve();
                 }
             }
-            resolved_map.retain(|_, (_, weak)| weak.upgrade().is_some());
+            // Drop buffers nothing refers to anymore: the map holds the only handle.
+            resolved_map.retain(|_, (_, handle)| Arc::strong_count(handle) > 1);
         }
 
         Ok(buffer)
@@ -761,7 +748,7 @@ impl LazyBackend for LazyCudaDevice {
     }
 
     fn get_specialized_op(&self, op: &dyn LazyCustomOp) -> Option<Box<CudaCustomFn>> {
-        CUSTOM_OP_HANDLER.with(|h| h.borrow().get(op.name()).cloned())
+        self.custom_ops.lock().unwrap().get(op.name()).cloned()
     }
 
     fn install_custom_op(
@@ -769,7 +756,10 @@ impl LazyBackend for LazyCudaDevice {
         op: &dyn LazyCustomOp,
         func: Box<CudaCustomFn>,
     ) -> Option<&CudaCustomFn> {
-        CUSTOM_OP_HANDLER.with(|h| h.borrow_mut().insert(op.name().to_string(), func));
+        self.custom_ops
+            .lock()
+            .unwrap()
+            .insert(op.name().to_string(), func);
         None
     }
 
