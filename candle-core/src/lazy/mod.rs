@@ -2003,4 +2003,193 @@ mod tests {
         )?;
         Ok(())
     }
+    // Regression tests for problems found while reviewing the CUDA backend. Each compares
+    // the lazy device with the eager one.
+
+    #[test]
+    fn lazy_reduce_narrow() -> Result<()> {
+        // A reduction over a narrowed view must honour the view's start offset.
+        let reduce = |device: &Device| {
+            let t = Tensor::from_slice(&[0f32, 1., 2., 3., 4., 5.], (2, 3), device)?;
+            t.narrow(1, 1, 2)?.sum_keepdim(1)
+        };
+        run_cmp(
+            reduce,
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+        )
+    }
+
+    #[test]
+    fn lazy_zeros_slice_set() -> Result<()> {
+        // `zeros` followed by `slice_set` must keep the zeros outside the written slice.
+        let f = |device: &Device| {
+            let cache = Tensor::zeros((2, 3), DType::F32, device)?;
+            let k = Tensor::from_slice(&[7f32, 8.], (2, 1), device)?;
+            cache.slice_set(&k, 1, 1)?;
+            Ok(cache)
+        };
+        run_cmp(
+            f,
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+        )
+    }
+
+    #[test]
+    fn lazy_slice_set_into_evaluated() -> Result<()> {
+        // Writing into a tensor that has already been evaluated keeps its old contents, as a
+        // KV cache does across decoding steps.
+        let f = |device: &Device| {
+            let cache = Tensor::zeros((2, 4), DType::F32, device)?;
+            let k1 = Tensor::from_slice(&[1f32, 2.], (2, 1), device)?;
+            cache.slice_set(&k1, 1, 0)?;
+            // Reading the cache evaluates it, as happens between decoding steps.
+            let _ = cache.to_vec2::<f32>()?;
+            let k2 = Tensor::from_slice(&[3f32, 4.], (2, 1), device)?;
+            cache.slice_set(&k2, 1, 1)?;
+            Ok(cache)
+        };
+        run_cmp(
+            f,
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+        )
+    }
+
+    #[test]
+    fn lazy_slice_set_into_pending() -> Result<()> {
+        // Writing into a tensor whose value has not been computed yet keeps that value.
+        let f = |device: &Device| {
+            let x = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], (2, 3), device)?;
+            let dst = x.exp()?;
+            let k = Tensor::from_slice(&[7f32, 8.], (2, 1), device)?;
+            dst.slice_set(&k, 1, 1)?;
+            Ok(dst)
+        };
+        run_cmp(
+            f,
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+        )
+    }
+
+    #[test]
+    fn lazy_plan_cache_wiring() -> Result<()> {
+        // Two graphs with the same sequence of op types but different edges must not share a
+        // memory plan. In the first, exp(x) is dead after sqrt and its buffer can be reused;
+        // in the second the final add still needs it.
+        let lazy = Device::Lazy(LazyDevice::new(0)?);
+        let reference = reference_device()?;
+        let x: Vec<f32> = (0..8).map(|i| i as f32 * 0.25).collect();
+        let first = |device: &Device| {
+            let x = Tensor::from_slice(&x, 8, device)?;
+            let a = x.exp()?;
+            let b = a.sqrt()?;
+            let c = b.affine(2.0, 0.0)?;
+            c + b
+        };
+        let second = |device: &Device| {
+            let x = Tensor::from_slice(&x, 8, device)?;
+            let a = x.exp()?;
+            let b = a.sqrt()?;
+            let c = b.affine(2.0, 0.0)?;
+            c + a
+        };
+        run_cmp(first, &[&lazy, &reference])?;
+        run_cmp(second, &[&lazy, &reference])
+    }
+
+    #[test]
+    fn lazy_plan_cache_held_tensor() -> Result<()> {
+        // The same graph run with a temporary intermediate, then with that intermediate kept
+        // by the caller. The kept tensor needs a buffer of its own, so the first plan does not
+        // apply.
+        let lazy = Device::Lazy(LazyDevice::new(0)?);
+        let reference = reference_device()?;
+        let x: Vec<f32> = (0..8).map(|i| i as f32 * 0.25).collect();
+        let temporary = |device: &Device| {
+            let x = Tensor::from_slice(&x, 8, device)?;
+            x.exp()?.sqrt()?.affine(2.0, 0.0)?.sin()
+        };
+        run_cmp(temporary, &[&lazy, &reference])?;
+        let held = |device: &Device| {
+            let x = Tensor::from_slice(&x, 8, device)?;
+            let a = x.exp()?;
+            let y = a.sqrt()?.affine(2.0, 0.0)?.sin()?;
+            // Evaluating y must leave a intact.
+            let _ = y.to_vec1::<f32>()?;
+            Ok(a)
+        };
+        run_cmp(held, &[&lazy, &reference])
+    }
+
+    #[test]
+    fn lazy_dropped_source_still_pending() -> Result<()> {
+        // A pending graph keeps the buffer of an evaluated tensor alive after the caller drops
+        // that tensor, even when other graphs run in between.
+        let f = |device: &Device| {
+            let x = Tensor::from_slice(&[1f32, 2., 3., 4.], 4, device)?;
+            let a = x.exp()?;
+            let _ = a.to_vec1::<f32>()?;
+            let b = a.affine(2.0, 0.0)?;
+            drop(a);
+            let _ = x.sqrt()?.to_vec1::<f32>()?;
+            Ok(b)
+        };
+        run_cmp(
+            f,
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+        )
+    }
+
+    #[test]
+    fn lazy_cross_thread() -> Result<()> {
+        // A tensor evaluated on one thread is usable from another.
+        let f = |device: &Device| {
+            let device = device.clone();
+            let a = std::thread::spawn(move || -> Result<Tensor> {
+                let x = Tensor::from_slice(&[1f32, 2., 3., 4.], 4, &device)?;
+                let a = x.exp()?;
+                let _ = a.to_vec1::<f32>()?;
+                Ok(a)
+            })
+            .join()
+            .unwrap()?;
+            a.affine(2.0, 0.0)
+        };
+        run_cmp(
+            f,
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+        )
+    }
+
+    #[test]
+    #[ignore = "Var::set on a lazy tensor replaces the shared op node in place, so the new value depends on itself (cycle)"]
+    fn lazy_var_set() -> Result<()> {
+        // Three SGD steps: backward works on the lazy device, the parameter update does not.
+        let f = |device: &Device| {
+            let w = crate::Var::from_slice(&[1f32, 2., 3., 4.], 4, device)?;
+            let x = Tensor::from_slice(&[0.5f32, -1., 2., 1.], 4, device)?;
+            for _ in 0..3 {
+                let loss = (w.as_tensor() * &x)?.sqr()?.sum_all()?;
+                let grads = loss.backward()?;
+                let g = grads.get(&w).expect("no gradient for w");
+                w.set(&(w.as_tensor() - (g * 0.1)?)?)?;
+            }
+            Ok(w.as_tensor().clone())
+        };
+        run_cmp(
+            f,
+            &[&Device::Lazy(LazyDevice::new(0)?), &reference_device()?],
+        )
+    }
+
+    #[test]
+    fn lazy_empty() -> Result<()> {
+        let device = Device::Lazy(LazyDevice::new(0)?);
+        let z = Tensor::zeros((0, 3), DType::F32, &device)?;
+        assert!(z.to_vec2::<f32>()?.is_empty());
+        let z = Tensor::zeros(0, DType::F32, &device)?;
+        assert!(z.to_vec1::<f32>()?.is_empty());
+        let e = Tensor::from_slice::<_, f32>(&[], 0, &device)?;
+        assert!(e.affine(2.0, 0.0)?.to_vec1::<f32>()?.is_empty());
+        Ok(())
+    }
 }
