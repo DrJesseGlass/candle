@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod cost;
 pub mod custom;
 pub mod ops;
 
@@ -610,15 +611,17 @@ pub fn determine_tensor_source(source: &LazyStorage) -> &LazyStorage {
     source
 }
 
-struct UsageRecord {
-    id: Option<BufferId>,
-    producer: Option<usize>,
-    last_consumer: usize,
-    layout: Layout,
-    dtype: DType,
+pub(crate) struct UsageRecord {
+    pub(crate) id: Option<BufferId>,
+    /// Position in the execution order that produces the buffer.
+    pub(crate) producer: Option<usize>,
+    /// Last position that reads the buffer.
+    pub(crate) last_consumer: usize,
+    pub(crate) layout: Layout,
+    pub(crate) dtype: DType,
 }
 
-fn calculate_usage_records(graph: &[&LazyStorage]) -> BTreeMap<BufferId, UsageRecord> {
+pub(crate) fn calculate_usage_records(graph: &[&LazyStorage]) -> BTreeMap<BufferId, UsageRecord> {
     let mut records = BTreeMap::new();
     let topo_len = graph.len() - 1;
     for (i, node) in graph.iter().rev().enumerate() {
@@ -926,12 +929,18 @@ pub trait LazyBackend {
     /// Collect buffer ids of nodes that are externally held or already resolved.
     /// Pinned buffers indicate they should be excluded from buffer reusage.
     fn get_pinned_buffers(graph: &[&LazyStorage]) -> HashSet<BufferId> {
-        graph
-            .iter()
-            .filter(|n| n.is_externally_held() && !matches!(n.op(), Op::Resolved(_)))
-            .map(|n| *n.buffer_id())
-            .collect()
+        pinned_buffers(graph)
     }
+}
+
+/// Buffer ids of nodes that are externally held and not yet resolved. These must not share
+/// an allocation with other nodes; see [`LazyBackend::get_pinned_buffers`].
+pub(crate) fn pinned_buffers(graph: &[&LazyStorage]) -> HashSet<BufferId> {
+    graph
+        .iter()
+        .filter(|n| n.is_externally_held() && !matches!(n.op(), Op::Resolved(_)))
+        .map(|n| *n.buffer_id())
+        .collect()
 }
 
 impl LazyStorage {
