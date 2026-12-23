@@ -104,6 +104,10 @@ required-features = ["cuda", "nccl", "flash-attn"]
 name = "machine_profile"
 
 [[example]]
+name = "lazy_cost"
+required-features = ["cuda"]
+
+[[example]]
 name = "reinforcement-learning"
 required-features = ["pyo3"]
 
