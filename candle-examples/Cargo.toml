@@ -101,6 +101,9 @@ name = "llama_multiprocess"
 required-features = ["cuda", "nccl", "flash-attn"]
 
 [[example]]
+name = "machine_profile"
+
+[[example]]
 name = "reinforcement-learning"
 required-features = ["pyo3"]
 
