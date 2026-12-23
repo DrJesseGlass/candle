@@ -108,6 +108,10 @@ name = "lazy_cost"
 required-features = ["cuda"]
 
 [[example]]
+name = "speedrun"
+required-features = ["candle-datasets"]
+
+[[example]]
 name = "reinforcement-learning"
 required-features = ["pyo3"]
 
