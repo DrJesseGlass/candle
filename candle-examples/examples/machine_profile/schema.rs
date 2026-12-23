@@ -147,8 +147,13 @@ pub struct TransferEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectiveEntry {
+    /// `all_reduce` or `all_to_all`.
     pub op: String,
+    /// Empty for the size grid; `moe_dispatch` for the preset's expert dispatch message.
+    #[serde(default)]
+    pub label: String,
     pub dtype: String,
+    /// Bytes per rank: the buffer each rank reduces, or the buffer each rank sends.
     pub bytes: u64,
     #[serde(flatten)]
     pub sample: Sample,

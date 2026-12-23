@@ -464,14 +464,18 @@ fn main() -> Result<()> {
                 id_file: &args.id_file,
                 quick: args.quick,
             };
-            collective::run(&cargs, &timer, budget, &mut profile)?;
+            collective::run(&cargs, &timer, &model, budget, &mut profile)?;
         }
         #[cfg(not(feature = "nccl"))]
         {
             if !args.only.is_empty() {
                 eprintln!("the collective section needs --features nccl");
             }
-            profile.skip("collective", "all_reduce", "built without the nccl feature");
+            profile.skip(
+                "collective",
+                "all_reduce, all_to_all",
+                "built without the nccl feature",
+            );
         }
     }
 
