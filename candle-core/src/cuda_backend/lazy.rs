@@ -957,6 +957,16 @@ impl LazyBackend for LazyCudaDevice {
                     })
                     .collect::<Result<_>>()?;
                 let dst = allocator.get(current.buffer_id())?;
+                // The node's own eager op has its parameters; the registry only knows the
+                // instance that registered last under this name.
+                if let Some(op) = custom_op.op().eager_op() {
+                    let inline = InlineCustomOp {
+                        op,
+                        device: self.clone(),
+                    };
+                    inline.call(&args, dst)?;
+                    return Ok(());
+                }
                 let Some(specialized_op) = self.get_specialized_op(custom_op.op()) else {
                     crate::bail!("no cuda implementation for custom op {}", custom_op.name())
                 };

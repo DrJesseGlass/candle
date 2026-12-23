@@ -704,6 +704,11 @@ impl candle::lazy::custom::LazyCustomOp for RmsNorm {
     fn expected_edges(&self) -> usize {
         2
     }
+
+    /// Each node keeps its own epsilon.
+    fn eager_op(&self) -> Option<candle::lazy::custom::CustomOp> {
+        Some(candle::lazy::custom::CustomOp::Two(Box::new(self.clone())))
+    }
 }
 
 pub fn rms_norm_slow(x: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
@@ -991,6 +996,13 @@ impl candle::lazy::custom::LazyCustomOp for LayerNorm {
 
     fn expected_edges(&self) -> usize {
         3
+    }
+
+    /// Each node keeps its own epsilon.
+    fn eager_op(&self) -> Option<candle::lazy::custom::CustomOp> {
+        Some(candle::lazy::custom::CustomOp::Three(Box::new(
+            self.clone(),
+        )))
     }
 }
 

@@ -73,6 +73,14 @@ pub trait LazyCustomOp: LazyCustomOpClone + Send + Sync {
 
     fn expected_edges(&self) -> usize;
 
+    /// The eager op that computes this node, carrying its parameters. A backend that gets
+    /// `Some` runs this instance; otherwise it runs the op registered under `name()`, which
+    /// is whichever instance registered last, so ops with state such as a sort width or an
+    /// epsilon should return themselves here.
+    fn eager_op(&self) -> Option<CustomOp> {
+        None
+    }
+
     /// Forward pass. Note that the storage can use arbitrary strides,
     /// offsets etc so the associated layout should be used to access it.
     fn fwd(&self, args: &[(&LazyStorage, &Layout)]) -> Result<(LazyStorage, Shape)> {

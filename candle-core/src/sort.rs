@@ -282,6 +282,11 @@ impl crate::lazy::custom::LazyCustomOp for ArgSort {
     fn expected_edges(&self) -> usize {
         1
     }
+
+    /// Each node sorts with its own width and direction.
+    fn eager_op(&self) -> Option<crate::lazy::custom::CustomOp> {
+        Some(crate::lazy::custom::CustomOp::One(Box::new(*self)))
+    }
 }
 
 impl Tensor {

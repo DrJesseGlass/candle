@@ -2578,6 +2578,30 @@ mod tests {
         })
     }
 
+    /// Two sorts of different widths in one graph: the backend has to run each node's own
+    /// op rather than the instance registered last under the shared name.
+    #[test]
+    fn lazy_arg_sort_two_widths() -> Result<()> {
+        let lazy = Device::new_lazy(0)?;
+        let reference = reference_device()?;
+        let vals: Vec<f32> = (0..24).map(|i| ((i * 7919) % 23) as f32 - 11.0).collect();
+        run_cmp(
+            |dev| {
+                let x = Tensor::from_slice(&vals, (6, 4), dev)?;
+                let top = x.arg_sort_last_dim(false)?.narrow(1, 0, 2)?.flatten_all()?;
+                let order = top.to_dtype(DType::F32)?.arg_sort_last_dim(true)?;
+                let sorted = top.gather(&order, 0)?;
+                let counts = Tensor::zeros(4, DType::F32, dev)?.index_add(
+                    &top,
+                    &Tensor::ones(12, DType::F32, dev)?,
+                    0,
+                )?;
+                Tensor::cat(&[sorted.to_dtype(DType::F32)?, counts], 0)
+            },
+            &[&lazy, &reference],
+        )
+    }
+
     #[test]
     fn lazy_arg_sort() -> Result<()> {
         let lazy = Device::new_lazy(0)?;
