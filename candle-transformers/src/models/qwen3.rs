@@ -184,6 +184,20 @@ impl Qwen3Attention {
         attn_mask: Option<&Tensor>,
         offset: usize,
     ) -> Result<Tensor> {
+        let (q, k, v) = self.qkv(x, offset)?;
+        let (k, v) = self.kv_cache.append(&k, &v)?;
+        self.attend(&q, &k, &v, attn_mask)
+    }
+
+    /// Attention over the input alone, without touching the cache.
+    pub(crate) fn forward_train(&self, x: &Tensor, attn_mask: Option<&Tensor>) -> Result<Tensor> {
+        let (q, k, v) = self.qkv(x, 0)?;
+        self.attend(&q, &k, &v, attn_mask)
+    }
+
+    /// Projected, normalised and rotated heads: `(B, H, L, D)` queries, `(B, KV, L, D)` keys
+    /// and values.
+    fn qkv(&self, x: &Tensor, offset: usize) -> Result<(Tensor, Tensor, Tensor)> {
         let (b, l, _) = x.dims3()?;
 
         // 1. Proj
@@ -212,13 +226,21 @@ impl Qwen3Attention {
 
         // 4. RoPE
         let (q, k) = self.rotary_emb.apply(&q, &k, offset)?;
+        Ok((q, k, v))
+    }
 
-        // 5. Accumulate KV cache
-        let (k, v) = self.kv_cache.append(&k, &v)?;
+    fn attend(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        attn_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b, _, l, _) = q.dims4()?;
 
         // 6. GQA repeat_kv
-        let k = repeat_kv(k, self.num_kv_groups)?.contiguous()?;
-        let v = repeat_kv(v, self.num_kv_groups)?.contiguous()?;
+        let k = repeat_kv(k.clone(), self.num_kv_groups)?.contiguous()?;
+        let v = repeat_kv(v.clone(), self.num_kv_groups)?.contiguous()?;
 
         // 7. Attention score
         let scale = 1.0 / (self.head_dim as f64).sqrt();
@@ -275,6 +297,15 @@ impl DecoderLayer {
         x + h2
     }
 
+    fn forward_train(&self, x: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
+        let h = self.ln1.forward(x)?;
+        let h = self.self_attn.forward_train(&h, mask)?;
+        let x = (x + h)?;
+        let h2 = self.ln2.forward(&x)?;
+        let h2 = h2.apply(&self.mlp)?;
+        x + h2
+    }
+
     fn clear_kv_cache(&mut self) {
         self.self_attn.clear_kv_cache();
     }
@@ -308,10 +339,22 @@ impl Model {
         })
     }
 
-    fn clear_kv_cache(&mut self) {
+    pub fn clear_kv_cache(&mut self) {
         for l in &mut self.layers {
             l.clear_kv_cache();
         }
+    }
+
+    /// Hidden states for every position of `input`, `(B, L, hidden)`, without reading or
+    /// writing the key-value cache. The causal mask is built on the device.
+    pub fn forward_train(&self, input: &Tensor) -> Result<Tensor> {
+        let (_, l) = input.dims2()?;
+        let mut h = self.embed_tokens.forward(input)?;
+        let mask = crate::utils::causal_mask(l, 0, self.dtype, &self.device)?;
+        for layer in &self.layers {
+            h = layer.forward_train(&h, Some(&mask))?;
+        }
+        self.norm.forward(&h)
     }
 
     fn causal_mask(
@@ -383,7 +426,92 @@ impl ModelForCausalLM {
             .apply(&self.lm_head)
     }
 
+    /// Logits for every position, `(B, L, vocab)`, for teacher-forced training.
+    pub fn forward_train(&self, input: &Tensor) -> Result<Tensor> {
+        self.base.forward_train(input)?.apply(&self.lm_head)
+    }
+
     pub fn clear_kv_cache(&mut self) {
         self.base.clear_kv_cache();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_nn::{VarBuilder, VarMap};
+
+    fn tiny() -> Config {
+        Config {
+            vocab_size: 64,
+            hidden_size: 32,
+            intermediate_size: 48,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            head_dim: 8,
+            attention_bias: false,
+            num_key_value_heads: 2,
+            max_position_embeddings: 64,
+            sliding_window: None,
+            max_window_layers: 0,
+            tie_word_embeddings: true,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            use_sliding_window: false,
+            hidden_act: Activation::Silu,
+        }
+    }
+
+    /// The training forward matches teacher-forced decoding through the cache.
+    #[test]
+    fn train_forward_matches_incremental() -> Result<()> {
+        let dev = Device::Cpu;
+        let cfg = tiny();
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let mut model = ModelForCausalLM::new(&cfg, vb)?;
+        let tokens = Tensor::new(&[[3u32, 17, 9, 42, 5]], &dev)?;
+        let train = model.forward_train(&tokens)?;
+        assert_eq!(train.dims(), &[1, 5, 64]);
+        let first = model.forward(&tokens.narrow(1, 0, 3)?, 0)?;
+        let second = model.forward(&tokens.narrow(1, 3, 2)?, 3)?;
+        let diff = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            (a - b)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()
+        };
+        assert!(diff(&train.narrow(1, 2, 1)?, &first)? < 1e-4);
+        assert!(diff(&train.narrow(1, 4, 1)?, &second)? < 1e-4);
+        Ok(())
+    }
+
+    /// The training forward records as one graph on the lazy device and matches eager.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn lazy_train_forward_matches_eager() -> Result<()> {
+        let cfg = tiny();
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
+        let _ = ModelForCausalLM::new(&cfg, vb)?;
+        let tokens = Tensor::new(&[[3u32, 17, 9, 42, 5], [8, 8, 1, 60, 33]], &Device::Cpu)?;
+        let run = |dev: &Device| -> Result<Vec<f32>> {
+            let mut tensors = std::collections::HashMap::new();
+            for (name, var) in varmap.data().lock().unwrap().iter() {
+                tensors.insert(name.clone(), var.as_tensor().to_device(dev)?);
+            }
+            let vb = VarBuilder::from_tensors(tensors, DType::F32, dev);
+            let model = ModelForCausalLM::new(&cfg, vb)?;
+            model
+                .forward_train(&tokens.to_device(dev)?)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+        let a = run(&Device::new_cuda(0)?)?;
+        let b = run(&Device::new_lazy(0)?)?;
+        let diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(diff < 1e-4, "lazy and eager differ by {diff}");
+        Ok(())
     }
 }

@@ -56,3 +56,25 @@ pub fn repeat_kv(xs: Tensor, n_rep: usize) -> Result<Tensor> {
         Tensor::cat(&vec![&xs; n_rep], 2)?.reshape((b_sz, n_kv_head * n_rep, seq_len, head_dim))
     }
 }
+
+/// Additive causal mask of shape `(1, 1, len, len + offset)`, zero where a query may attend
+/// and minus infinity elsewhere, built on the device from an index comparison so a recorded
+/// graph does not upload it every step.
+pub fn causal_mask(
+    len: usize,
+    offset: usize,
+    dtype: candle::DType,
+    device: &candle::Device,
+) -> Result<Tensor> {
+    let keep = Tensor::tril2(len, candle::DType::U8, device)?;
+    let keep = if offset > 0 {
+        let past = Tensor::ones((len, offset), candle::DType::U8, device)?;
+        Tensor::cat(&[past, keep], 1)?
+    } else {
+        keep
+    };
+    let zeros = Tensor::zeros((len, len + offset), dtype, device)?;
+    let minf = Tensor::full(f32::NEG_INFINITY, (len, len + offset), device)?.to_dtype(dtype)?;
+    keep.where_cond(&zeros, &minf)?
+        .reshape((1, 1, len, len + offset))
+}

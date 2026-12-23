@@ -64,7 +64,7 @@ pub struct SparseMoe {
 
 impl SparseMoe {
     /// Fresh or stacked weights: `gate.weight`, `experts.gate_proj`, `experts.up_proj`,
-    /// `experts.down_proj` and optionally `correction_bias`.
+    /// `experts.down_proj` and optionally `gate.e_score_correction_bias`.
     pub fn new(
         cfg: SparseMoeConfig,
         d_model: usize,
@@ -80,7 +80,8 @@ impl SparseMoe {
         let down_proj = vb_e.get_with_hints((e, d_model, moe_ff), "down_proj", init)?;
         let correction_bias = if cfg.correction_bias {
             Some(
-                vb.get_with_hints(e, "correction_bias", crate::init::ZERO)?
+                vb.pp("gate")
+                    .get_with_hints(e, "e_score_correction_bias", crate::init::ZERO)?
                     .to_dtype(DType::F32)?,
             )
         } else {
@@ -165,13 +166,20 @@ impl SparseMoe {
         Ok((ids, w))
     }
 
-    /// Runs the routed experts; `xs` is `(.., d_model)` and the output has the same shape.
+    /// Runs the routed experts with the configured capacity; `xs` is `(.., d_model)` and
+    /// the output has the same shape.
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        self.forward_with_capacity(xs, self.cfg.capacity)
+    }
+
+    /// Runs the routed experts with `capacity` slots per expert. A capacity equal to the
+    /// token count never drops an assignment.
+    pub fn forward_with_capacity(&self, xs: &Tensor, capacity: usize) -> Result<Tensor> {
         let d = xs.dim(D::Minus1)?;
         let x = xs.reshape(((), d))?;
         let n = x.dim(0)?;
         let dev = x.device();
-        let (e, k, c) = (self.cfg.num_experts, self.cfg.top_k, self.cfg.capacity);
+        let (e, k, c) = (self.cfg.num_experts, self.cfg.top_k, capacity);
         let nk = n * k;
         let slots = e * c;
 
@@ -395,7 +403,7 @@ mod tests {
         let mut w = weights(&dev)?;
         // A large bias on expert 3 selects it for every token without changing its weight.
         w.insert(
-            "correction_bias".to_string(),
+            "gate.e_score_correction_bias".to_string(),
             Tensor::new(&[0f32, 0., 0., 10.], &dev)?,
         );
         let vb = VarBuilder::from_tensors(w, DType::F32, &dev);
