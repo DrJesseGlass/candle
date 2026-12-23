@@ -227,6 +227,48 @@ impl candle::CustomOp3 for RotaryEmbI {
         let out = candle::MetalStorage::new(output, device.clone(), el, src.dtype());
         Ok((out, l_src.shape().clone()))
     }
+
+    fn lazy_fwd(
+        &self,
+        src: &candle::LazyStorage,
+        src_l: &Layout,
+        cos: &candle::LazyStorage,
+        cos_l: &Layout,
+        sin: &candle::LazyStorage,
+        sin_l: &Layout,
+    ) -> Result<(candle::LazyStorage, Shape)> {
+        let (mut storage, _) =
+            LazyCustomOp::fwd(self, &[(src, src_l), (cos, cos_l), (sin, sin_l)])?;
+        storage.register_custom_op(CustomOp::Three(Box::new(self.clone())));
+
+        let src =
+            Tensor::from_storage(src.clone().into(), src_l.shape(), BackpropOp::none(), false);
+        let cos =
+            Tensor::from_storage(cos.clone().into(), cos_l.shape(), BackpropOp::none(), false);
+        let sin =
+            Tensor::from_storage(sin.clone().into(), sin_l.shape(), BackpropOp::none(), false);
+
+        let result = self.fallback(&[&src, &cos, &sin])?;
+        let (inner, _layout) = self.extract_lazy(result)?;
+
+        storage.add_custom_fallback(LazyCustomOp::name(self), inner);
+
+        Ok((storage, src_l.shape().clone()))
+    }
+}
+
+impl candle::lazy::custom::LazyCustomOp for RotaryEmbI {
+    fn name(&self) -> &'static str {
+        "rotary-emb-int"
+    }
+
+    fn fallback(&self, tensors: &[&Tensor]) -> Result<Tensor> {
+        rope_i_slow(tensors[0], tensors[1], tensors[2])
+    }
+
+    fn expected_edges(&self) -> usize {
+        3
+    }
 }
 
 fn rope_check_cs(cs: &Tensor, b_sz: usize) -> Result<(usize, usize)> {
@@ -824,6 +866,52 @@ impl candle::CustomOp3 for RotaryEmbThd {
         let out = candle::MetalStorage::new(output, device.clone(), el, src.dtype());
         Ok((out, l_src.shape().clone()))
     }
+
+    fn lazy_fwd(
+        &self,
+        src: &candle::LazyStorage,
+        src_l: &Layout,
+        cos: &candle::LazyStorage,
+        cos_l: &Layout,
+        sin: &candle::LazyStorage,
+        sin_l: &Layout,
+    ) -> Result<(candle::LazyStorage, Shape)> {
+        let (mut storage, _) =
+            LazyCustomOp::fwd(self, &[(src, src_l), (cos, cos_l), (sin, sin_l)])?;
+        storage.register_custom_op(CustomOp::Three(Box::new(self.clone())));
+
+        let src =
+            Tensor::from_storage(src.clone().into(), src_l.shape(), BackpropOp::none(), false);
+        let cos =
+            Tensor::from_storage(cos.clone().into(), cos_l.shape(), BackpropOp::none(), false);
+        let sin =
+            Tensor::from_storage(sin.clone().into(), sin_l.shape(), BackpropOp::none(), false);
+
+        let result = self.fallback(&[&src, &cos, &sin])?;
+        let (inner, _layout) = self.extract_lazy(result)?;
+
+        storage.add_custom_fallback(LazyCustomOp::name(self), inner);
+
+        Ok((storage, src_l.shape().clone()))
+    }
+}
+
+impl candle::lazy::custom::LazyCustomOp for RotaryEmbThd {
+    fn name(&self) -> &'static str {
+        "rotary-emb-thd"
+    }
+
+    /// The `(b, t, h, d)` input is the `(b, h, t, d)` layout of `rope` transposed.
+    fn fallback(&self, tensors: &[&Tensor]) -> Result<Tensor> {
+        let x = tensors[0].transpose(1, 2)?.contiguous()?;
+        rope_slow(&x, tensors[1], tensors[2])?
+            .transpose(1, 2)?
+            .contiguous()
+    }
+
+    fn expected_edges(&self) -> usize {
+        3
+    }
 }
 
 pub fn rope_thd(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
@@ -852,4 +940,57 @@ pub fn rope_thd(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         candle::bail!("sin has to be contiguous in rope")
     }
     xs.apply_op3_no_bwd(cos, sin, &RotaryEmbThd)
+}
+
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
+mod lazy_tests {
+    use super::*;
+    use candle::{DType, Device};
+
+    fn reference_device() -> Result<Device> {
+        #[cfg(feature = "metal")]
+        return Device::new_metal(0);
+        #[cfg(not(feature = "metal"))]
+        Device::new_cuda(0)
+    }
+
+    fn inputs(dev: &Device, thd: bool) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b, h, t, d) = (2, 3, 5, 8);
+        let n = b * h * t * d;
+        let xs: Vec<f32> = (0..n)
+            .map(|i| ((i * 37 % 101) as f32 / 50.0) - 1.0)
+            .collect();
+        let shape = if thd { (b, t, h, d) } else { (b, h, t, d) };
+        let xs = Tensor::from_vec(xs, shape, dev)?;
+        let angles: Vec<f32> = (0..t * d / 2).map(|i| i as f32 * 0.1).collect();
+        let angles = Tensor::from_vec(angles, (t, d / 2), dev)?;
+        Ok((xs, angles.cos()?, angles.sin()?))
+    }
+
+    fn check(f: fn(&Tensor, &Tensor, &Tensor) -> Result<Tensor>, thd: bool) -> Result<()> {
+        let mut outs = Vec::new();
+        for dev in [Device::new_lazy(0)?, reference_device()?] {
+            let (xs, cos, sin) = inputs(&dev, thd)?;
+            outs.push(
+                f(&xs, &cos, &sin)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            );
+        }
+        let diff = outs[0]
+            .iter()
+            .zip(outs[1].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(diff < 1e-5, "lazy and eager rope differ by {diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_rope_variants() -> Result<()> {
+        check(rope, false)?;
+        check(rope_i, false)?;
+        check(rope_thd, true)
+    }
 }
