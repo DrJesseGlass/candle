@@ -284,6 +284,10 @@ impl LazyStorage {
         self.layout.shape()
     }
 
+    pub fn lazy_device(&self) -> &LazyDevice {
+        &self.lazy_device
+    }
+
     pub(crate) fn buffer_id(&self) -> &BufferId {
         &self.buffer_id
     }
@@ -2572,6 +2576,30 @@ mod tests {
                 0,
             )
         })
+    }
+
+    #[test]
+    fn lazy_arg_sort() -> Result<()> {
+        let lazy = Device::new_lazy(0)?;
+        let reference = reference_device()?;
+        let vals: Vec<f32> = (0..21).map(|i| ((i * 7919) % 23) as f32 - 11.0).collect();
+        run_cmp(
+            |dev| {
+                let x = Tensor::from_slice(&vals, (3, 7), dev)?;
+                x.arg_sort_last_dim(false)?.to_dtype(DType::F32)
+            },
+            &[&lazy, &reference],
+        )?;
+        run_cmp(
+            |dev| {
+                let x = Tensor::from_slice(&vals, (3, 7), dev)?;
+                let (sorted, ids) = x.sort_last_dim(true)?;
+                // The ids feed a gather, so their dtype has to be u32 on the lazy device too.
+                Tensor::cat(&[sorted, ids.to_dtype(DType::F32)?], 1)
+            },
+            &[&lazy, &reference],
+        )?;
+        Ok(())
     }
 
     #[test]

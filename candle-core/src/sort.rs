@@ -165,6 +165,28 @@ impl crate::CustomOp1 for ArgSort {
         Ok((dst, layout.shape().clone()))
     }
 
+    /// Records the sort as a custom node whose output is `u32`; the backend runs the eager
+    /// kernel when the graph executes.
+    fn lazy_fwd(
+        &self,
+        storage: &crate::LazyStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::LazyStorage, crate::Shape)> {
+        use crate::lazy::custom::CustomOp;
+        use crate::lazy::ops::CustomOpContainer;
+        let src = crate::LazyStorage::copy(storage, layout);
+        let device = src.lazy_device().clone();
+        let container = CustomOpContainer::new(vec![(src, layout.clone())], Box::new(*self));
+        let mut node = crate::LazyStorage::new(
+            crate::lazy::Op::CustomOp(container),
+            &crate::Layout::contiguous(layout.shape()),
+            crate::DType::U32,
+            device,
+        );
+        node.register_custom_op(CustomOp::One(Box::new(*self)));
+        Ok((node, layout.shape().clone()))
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -249,6 +271,17 @@ fn next_power_of_2(x: usize) -> usize {
         n *= 2
     }
     n
+}
+
+impl crate::lazy::custom::LazyCustomOp for ArgSort {
+    /// The same name as the eager op, which is how the backend finds the kernel.
+    fn name(&self) -> &'static str {
+        crate::CustomOp1::name(self)
+    }
+
+    fn expected_edges(&self) -> usize {
+        1
+    }
 }
 
 impl Tensor {
