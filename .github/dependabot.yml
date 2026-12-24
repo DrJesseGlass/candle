@@ -4,6 +4,8 @@ updates:
   # security updates and these version updates all apply to it. Fork main is a
   # pure mirror of upstream and carries no fork-specific config.
   - package-ecosystem: "cargo"
+    assignees:
+      - DrJesseGlass
     directory: "/"
     schedule:
       interval: "weekly"
@@ -19,6 +21,8 @@ updates:
       prefix: "chore(deps)"
 
   - package-ecosystem: "github-actions"
+    assignees:
+      - DrJesseGlass
     directory: "/"
     schedule:
       interval: "weekly"
