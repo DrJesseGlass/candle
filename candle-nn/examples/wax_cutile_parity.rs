@@ -1,4 +1,4 @@
-//! Runs the wax `rope` and `rms_norm` kernel bodies through NVIDIA's cuTile JIT and
+//! Runs the wax `rope`, `rms_norm` and `sdpa_vector` kernel bodies through NVIDIA's cuTile JIT and
 //! compares them with candle's CUDA kernels.
 //!
 //! The entries in `kernels` come from the huggingface/candle `wax` branch
@@ -284,6 +284,213 @@ mod kernels {
             let y: Tile<E, { [1, BLOCK] }> = convert_tile(tx * inv * tw);
             unsafe { out_part.store(y, [0i32, j]) };
         }
+    }
+    // ---- sdpa_vector (candle-wax/wax-kernels/src/sdpa.rs), helpers verbatim ----
+
+    /// Row score from the per lane products.
+    fn row_score<const R: i32>(
+        qk: Tile<f32, { [R, 32] }>,
+        sc_b: Tile<f32, { [R, 32] }>,
+    ) -> Tile<f32, { [R, 32] }> {
+        let dot: Tile<f32, { [R] }> = reduce_sum(qk, 1i32);
+        spread_scale::<R>(dot, sc_b)
+    }
+
+    /// Spread an already reduced per row total back across its lanes and scale it.
+    fn spread_scale<const R: i32>(
+        dot: Tile<f32, { [R] }>,
+        sc_b: Tile<f32, { [R, 32] }>,
+    ) -> Tile<f32, { [R, 32] }> {
+        let ts = const_shape![R, 32];
+        let dot_b: Tile<f32, { [R, 32] }> = dot.reshape(const_shape![R, 1]).broadcast(ts);
+        dot_b * sc_b
+    }
+
+    /// Single online softmax step
+    fn softmax_step<const R: i32>(
+        m_i: Tile<f32, { [R, 32] }>,
+        s: Tile<f32, { [R, 32] }>,
+    ) -> (
+        Tile<f32, { [R, 32] }>,
+        Tile<f32, { [R, 32] }>,
+        Tile<f32, { [R, 32] }>,
+    ) {
+        let m_new: Tile<f32, { [R, 32] }> = maxf(m_i, s, nan::Disabled, ftz::Disabled);
+        let alpha: Tile<f32, { [R, 32] }> = exp(m_i - m_new);
+        let p: Tile<f32, { [R, 32] }> = exp(s - m_new);
+        (m_new, alpha, p)
+    }
+
+    fn merge_softmax<const R: i32>(
+        m_i: Tile<f32, { [R, 32] }>,
+        l_i: Tile<f32, { [R, 32] }>,
+    ) -> (
+        Tile<f32, { [R, 32] }>,
+        Tile<f32, { [32] }>,
+        Tile<f32, { [32] }>,
+    ) {
+        let ts = const_shape![R, 32];
+        let one_row = const_shape![1, 32];
+        let m_row: Tile<f32, { [R] }> = reduce_max(m_i, 1i32);
+        let mt: Tile<f32, { [R, 32] }> = m_row.reshape(const_shape![R, 1]).broadcast(ts);
+        let l_row: Tile<f32, { [R] }> = reduce_max(l_i, 1i32);
+        let lt: Tile<f32, { [R, 32] }> = l_row.reshape(const_shape![R, 1]).broadcast(ts);
+        let gm_w: Tile<f32, { [32] }> = reduce_max(mt, 0i32);
+        let gm: Tile<f32, { [R, 32] }> = gm_w.reshape(one_row).broadcast(ts);
+        let f: Tile<f32, { [R, 32] }> = exp(mt - gm);
+        let gl_w: Tile<f32, { [32] }> = reduce_sum(lt * f, 0i32);
+        (f, gm_w, gl_w)
+    }
+
+    /// Fold one key block into the running max, sum, and accumulator.
+    fn attend<const C: i32>(
+        s: Tile<f32, { [32, 32] }>,
+        vb: Tile<f32, { [32, C, 32] }>,
+        m_i: Tile<f32, { [32, 32] }>,
+        l_i: Tile<f32, { [32, 32] }>,
+        acc: Tile<f32, { [32, C, 32] }>,
+    ) -> (
+        Tile<f32, { [32, 32] }>,
+        Tile<f32, { [32, 32] }>,
+        Tile<f32, { [32, C, 32] }>,
+    ) {
+        let vs = const_shape![32, C, 32];
+        let rs = const_shape![32, 1, 32];
+        let (m_new, alpha, p) = softmax_step::<32>(m_i, s);
+        let ab: Tile<f32, { [32, C, 32] }> = alpha.reshape(rs).broadcast(vs);
+        let pb: Tile<f32, { [32, C, 32] }> = p.reshape(rs).broadcast(vs);
+        (m_new, l_i * alpha + p, acc * ab + vb * pb)
+    }
+
+    fn softcap<const R: i32>(x: Tile<f32, { [R, 32] }>, cap: f32) -> Tile<f32, { [R, 32] }> {
+        let ts = const_shape![R, 32];
+        let zero: Tile<f32, { [R, 32] }> = broadcast_scalar(0.0f32, ts);
+        let one: Tile<f32, { [R, 32] }> = broadcast_scalar(1.0f32, ts);
+        let mtwo: Tile<f32, { [R, 32] }> = broadcast_scalar(-2.0f32, ts);
+        let cut: Tile<f32, { [R, 32] }> = broadcast_scalar(0.25f32, ts);
+        let c3: Tile<f32, { [R, 32] }> = broadcast_scalar(-0.333_333_34f32, ts);
+        let c5: Tile<f32, { [R, 32] }> = broadcast_scalar(0.133_333_34f32, ts);
+        let c7: Tile<f32, { [R, 32] }> = broadcast_scalar(-0.053_968_254f32, ts);
+        let a: Tile<f32, { [R, 32] }> = absf(x);
+        let neg = cmpf(x, zero, predicate::LessThan, cmp_ordering::Ordered);
+        let small = cmpf(a, cut, predicate::LessThan, cmp_ordering::Ordered);
+        let x2: Tile<f32, { [R, 32] }> = x * x;
+        let ser: Tile<f32, { [R, 32] }> = x * (one + x2 * (c3 + x2 * (c5 + x2 * c7)));
+        let e: Tile<f32, { [R, 32] }> = exp(mtwo * a);
+        let bg: Tile<f32, { [R, 32] }> = (one - e) / (one + e);
+        let sg: Tile<f32, { [R, 32] }> = select(neg, zero - bg, bg);
+        let t: Tile<f32, { [R, 32] }> = select(small, ser, sg);
+        t * broadcast_scalar(cap, ts)
+    }
+
+    /// wax `sdpa_vector` with the output declared as this block's `[1, C, 32]` tile and
+    /// stored at block-relative index 0; everything else is the wax body. `q` is the query
+    /// repeated over 32 rows, `k`/`v` are `[kv_heads, n, C, 32]`, `meta` is `[n, gqa]` and
+    /// `scale` is `[scale, softcap]`, both spread over 32 lanes.
+    #[cutile::entry]
+    pub fn sdpa_vector_nv<E: ElementType, const C: i32, const CAP: i32>(
+        q: &Tensor<E, { [-1, -1, C, 32] }>,
+        k: &Tensor<E, { [-1, -1, C, 32] }>,
+        v: &Tensor<E, { [-1, -1, C, 32] }>,
+        meta: &Tensor<i32, { [-1, 32] }>,
+        scale: &Tensor<f32, { [-1, 32] }>,
+        out: &mut Tensor<E, { [1, C, 32] }>,
+    ) {
+        let ts = const_shape![32, 32];
+        let vs = const_shape![32, C, 32];
+        let rs = const_shape![32, 1, 32];
+        let kvt = const_shape![1, 32, C, 32];
+        let ot = const_shape![1, C, 32];
+        let one_row = const_shape![1, 32];
+        let one = const_shape![1, 1];
+        let head = get_tile_block_id().0;
+        let n: i32 = tile_to_scalar(load_tile(meta, one, [0i32, 0i32]).reshape(const_shape![]));
+        let gqa: i32 = tile_to_scalar(load_tile(meta, one, [1i32, 0i32]).reshape(const_shape![]));
+        let kv_head = head / gqa;
+        let sc: f32 = tile_to_scalar(load_tile(scale, one, [0i32, 0i32]).reshape(const_shape![]));
+
+        let mut cap: f32 = convert_scalar(0.0f32);
+        if CAP == 1i32 {
+            cap = tile_to_scalar(load_tile(scale, one, [1i32, 0i32]).reshape(const_shape![]));
+        }
+
+        let qp = q.partition(kvt);
+        let ktok: Token = get_tensor_token(k);
+        let kp: Partition<E, { [1, 32, C, 32] }> =
+            unsafe { make_partition_view(k, kvt, padding::Zero, dim_map::Identity, ktok) };
+        let vtok: Token = get_tensor_token(v);
+        let vp: Partition<E, { [1, 32, C, 32] }> =
+            unsafe { make_partition_view(v, kvt, padding::Zero, dim_map::Identity, vtok) };
+
+        let qw: Tile<f32, { [1, 32, C, 32] }> = convert_tile(qp.load([head, 0i32, 0i32, 0i32]));
+        let qb: Tile<f32, { [32, C, 32] }> = qw.reshape(vs);
+        let mut acc: Tile<f32, { [32, C, 32] }> = constant(0.0f32, vs);
+        let neg_inf: Tile<f32, { [32, 32] }> = broadcast_scalar(-1.0e30f32, ts);
+        let mut m_i: Tile<f32, { [32, 32] }> = neg_inf;
+        let mut l_i: Tile<f32, { [32, 32] }> = constant(0.0f32, ts);
+        let rows: Tile<i32, { [32] }> = iota(const_shape![32]);
+        let rows_b: Tile<i32, { [32, 32] }> = rows.reshape(const_shape![32, 1]).broadcast(ts);
+        let n_b: Tile<i32, { [32, 32] }> = broadcast_scalar(n, ts);
+        let sc_b: Tile<f32, { [32, 32] }> = broadcast_scalar(sc, ts);
+        let full = n / 32i32;
+
+        for jb in 0i32..full {
+            let kw: Tile<f32, { [1, 32, C, 32] }> =
+                convert_tile(kp.load([kv_head, jb, 0i32, 0i32]));
+            let kb: Tile<f32, { [32, C, 32] }> = kw.reshape(vs);
+            let vw: Tile<f32, { [1, 32, C, 32] }> =
+                convert_tile(vp.load([kv_head, jb, 0i32, 0i32]));
+            let vb: Tile<f32, { [32, C, 32] }> = vw.reshape(vs);
+            let prod: Tile<f32, { [32, C, 32] }> = qb * kb;
+            let part: Tile<f32, { [32, 32] }> = reduce_sum(prod, 1i32);
+            let raw: Tile<f32, { [32, 32] }> = row_score::<32>(part, sc_b);
+            let mut s: Tile<f32, { [32, 32] }> = raw;
+            if CAP == 1i32 {
+                s = softcap::<32>(raw, cap);
+            }
+
+            let (m_new, l_new, acc_new) = attend::<C>(s, vb, m_i, l_i, acc);
+            m_i = m_new;
+            l_i = l_new;
+            acc = acc_new;
+        }
+
+        if n - full * 32i32 > 0i32 {
+            let jb = full;
+            let kw: Tile<f32, { [1, 32, C, 32] }> =
+                convert_tile(kp.load([kv_head, jb, 0i32, 0i32]));
+            let kb: Tile<f32, { [32, C, 32] }> = kw.reshape(vs);
+            let vw: Tile<f32, { [1, 32, C, 32] }> =
+                convert_tile(vp.load([kv_head, jb, 0i32, 0i32]));
+            let vb: Tile<f32, { [32, C, 32] }> = vw.reshape(vs);
+            let prod: Tile<f32, { [32, C, 32] }> = qb * kb;
+            let part: Tile<f32, { [32, 32] }> = reduce_sum(prod, 1i32);
+            let raw: Tile<f32, { [32, 32] }> = row_score::<32>(part, sc_b);
+            let mut scaled: Tile<f32, { [32, 32] }> = raw;
+            if CAP == 1i32 {
+                scaled = softcap::<32>(raw, cap);
+            }
+            let idx: Tile<i32, { [32, 32] }> = rows_b + broadcast_scalar(jb * 32i32, ts);
+            let live = cmpi(idx, n_b, predicate::LessThan);
+            let s: Tile<f32, { [32, 32] }> = select(live, scaled, neg_inf);
+            let zb: Tile<f32, { [32, C, 32] }> = constant(0.0f32, vs);
+
+            let lb = live.reshape(rs).broadcast(vs);
+            let vlive: Tile<f32, { [32, C, 32] }> = select(lb, vb, zb);
+            let (m_new, l_new, acc_new) = attend::<C>(s, vlive, m_i, l_i, acc);
+            m_i = m_new;
+            l_i = l_new;
+            acc = acc_new;
+        }
+
+        let (f, _gm_w, gl_w) = merge_softmax::<32>(m_i, l_i);
+        let gl: Tile<f32, { [C, 32] }> = gl_w.reshape(one_row).broadcast(const_shape![C, 32]);
+        let fb: Tile<f32, { [32, C, 32] }> = f.reshape(rs).broadcast(vs);
+        let a: Tile<f32, { [32, C, 32] }> = acc * fb;
+        let nsum: Tile<f32, { [C, 32] }> = reduce_sum(a, 0i32);
+        let o: Tile<E, { [1, C, 32] }> = convert_tile((nsum / gl).reshape(ot));
+        let mut op = out.partition_mut(ot);
+        unsafe { op.store(o, [0i32, 0i32, 0i32]) };
     }
 }
 
@@ -621,6 +828,221 @@ impl CustomOp2 for WaxRmsNorm {
     }
 }
 
+/// Decode attention through the wax `sdpa_vector` body. `q` is the query repeated over 32
+/// rows, `[b, 32, d]`; `k` and `v` are `[kv_heads, n, d]`. Writes `[b, d]`.
+struct WaxSdpa {
+    scale: f32,
+    launches: usize,
+}
+
+impl WaxSdpa {
+    fn run<T: Elem>(
+        &self,
+        q: &CudaStorage,
+        ql: &Layout,
+        k: &CudaStorage,
+        kl: &Layout,
+        v: &CudaStorage,
+        vl: &Layout,
+    ) -> CResult<(CudaStorage, Shape)> {
+        let (b, _rows, d) = ql.shape().dims3()?;
+        let (kv_heads, n, _) = kl.shape().dims3()?;
+        if d % 32 != 0 || d > 512 || b % kv_heads != 0 {
+            candle::bail!("wax sdpa_vector needs d % 32 == 0, d <= 512 and b % kv_heads == 0")
+        }
+        let chunks = d / 32;
+        let gqa = b / kv_heads;
+        let device = &q.device;
+        let ctx = cutile::CutileContext::new(device)?;
+        let cctx = ctx.stream().context().clone();
+        let qr = ctx.read_storage::<T>(q, ql)?;
+        let kr = ctx.read_storage::<T>(k, kl)?;
+        let vr = ctx.read_storage::<T>(v, vl)?;
+        let meta: Vec<i32> = [n as i32, gqa as i32]
+            .iter()
+            .flat_map(|&x| [x; 32])
+            .collect();
+        let sc: Vec<f32> = [self.scale, 1.0].iter().flat_map(|&x| [x; 32]).collect();
+        let mut meta_dev = unsafe { device.alloc::<i32>(64)? };
+        device.memcpy_htod(&meta, &mut meta_dev)?;
+        let mut sc_dev = unsafe { device.alloc::<f32>(64)? };
+        device.memcpy_htod(&sc, &mut sc_dev)?;
+        let mr = ctx.read(&meta_dev, 0)?;
+        let sr = ctx.read(&sc_dev, 0)?;
+        let mut output = unsafe { device.alloc::<T>(b * d)? };
+        let ow = ctx.write(&mut output, 0)?;
+        let q_shape = i32s(&[b, 32, chunks, 32]);
+        let q_stride = i32s(&[32 * d, d, 32, 1]);
+        let kv_shape = i32s(&[kv_heads, n, chunks, 32]);
+        let kv_stride = i32s(&[n * d, d, 32, 1]);
+        let o_shape = i32s(&[b, chunks, 32]);
+        let o_stride = i32s(&[d, 32, 1]);
+        let generics = vec![T::NAME.to_string(), chunks.to_string(), "0".to_string()];
+        let make = || unsafe {
+            let qt = Arc::new(CtTensor::<T>::borrow_raw_parts(
+                qr.device_pointer().cu_deviceptr(),
+                cctx.clone(),
+                q_shape.clone(),
+                q_stride.clone(),
+            ));
+            let kt = Arc::new(CtTensor::<T>::borrow_raw_parts(
+                kr.device_pointer().cu_deviceptr(),
+                cctx.clone(),
+                kv_shape.clone(),
+                kv_stride.clone(),
+            ));
+            let vt = Arc::new(CtTensor::<T>::borrow_raw_parts(
+                vr.device_pointer().cu_deviceptr(),
+                cctx.clone(),
+                kv_shape.clone(),
+                kv_stride.clone(),
+            ));
+            let mt = Arc::new(CtTensor::<i32>::borrow_raw_parts(
+                mr.device_pointer().cu_deviceptr(),
+                cctx.clone(),
+                vec![2, 32],
+                vec![32, 1],
+            ));
+            let st = Arc::new(CtTensor::<f32>::borrow_raw_parts(
+                sr.device_pointer().cu_deviceptr(),
+                cctx.clone(),
+                vec![2, 32],
+                vec![32, 1],
+            ));
+            let ot = CtTensor::<T>::borrow_raw_parts(
+                ow.device_pointer().cu_deviceptr(),
+                cctx.clone(),
+                o_shape.clone(),
+                o_stride.clone(),
+            );
+            let out = ot.partition([1, chunks, 32]);
+            kernels::sdpa_vector_nv(qt, kt, vt, mt, st, out).generics(generics.clone())
+        };
+        cutile::kernel("sdpa launch", || {
+            make().sync_on(ctx.stream()).map_err(|e| format!("{e:?}"))
+        })?;
+        for _ in 1..self.launches {
+            cutile::kernel("sdpa launch", || unsafe {
+                make().async_on(ctx.stream()).map_err(|e| format!("{e:?}"))
+            })?;
+        }
+        drop((ow, qr, kr, vr, mr, sr));
+        Ok((
+            CudaStorage::wrap_cuda_slice(output, device.clone()),
+            Shape::from_dims(&[b, d]),
+        ))
+    }
+}
+
+impl CustomOp3 for WaxSdpa {
+    fn name(&self) -> &'static str {
+        "wax-cutile-sdpa"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> CResult<(CpuStorage, Shape)> {
+        candle::bail!("wax-cutile-sdpa needs CUDA tensors")
+    }
+
+    fn cuda_fwd(
+        &self,
+        q: &CudaStorage,
+        ql: &Layout,
+        k: &CudaStorage,
+        kl: &Layout,
+        v: &CudaStorage,
+        vl: &Layout,
+    ) -> CResult<(CudaStorage, Shape)> {
+        match q.dtype() {
+            DType::F32 => self.run::<f32>(q, ql, k, kl, v, vl),
+            DType::F16 => self.run::<f16>(q, ql, k, kl, v, vl),
+            DType::BF16 => self.run::<bf16>(q, ql, k, kl, v, vl),
+            dt => candle::bail!("wax-cutile-sdpa: unsupported dtype {dt:?}"),
+        }
+    }
+}
+
+/// Decode attention the way candle does it on CUDA today: matmul, softmax, matmul.
+fn sdpa_reference(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64, gqa: usize) -> Result<Tensor> {
+    let (b, d) = q.dims2()?;
+    let (kv_heads, n, _) = k.dims3()?;
+    let q = q.reshape((kv_heads, gqa, 1, d))?;
+    let k = k.reshape((kv_heads, 1, n, d))?;
+    let v = v.reshape((kv_heads, 1, n, d))?;
+    let scores = (q.broadcast_matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
+    let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+    Ok(probs.broadcast_matmul(&v)?.reshape((b, d))?)
+}
+
+fn sdpa_case(
+    device: &Device,
+    dtype: DType,
+    (b, kv_heads, n, d): (usize, usize, usize, usize),
+    iters: usize,
+) -> Result<()> {
+    let gqa = b / kv_heads;
+    let scale = 1.0 / (d as f64).sqrt();
+    let q = Tensor::randn(0f32, 1.0, (b, d), device)?.to_dtype(dtype)?;
+    let k = Tensor::randn(0f32, 1.0, (kv_heads, n, d), device)?.to_dtype(dtype)?;
+    let v = Tensor::randn(0f32, 1.0, (kv_heads, n, d), device)?.to_dtype(dtype)?;
+    let q_rep = q.unsqueeze(1)?.expand((b, 32, d))?.contiguous()?;
+    print!("sdpa   {dtype:?} heads{b} kv{kv_heads} n{n} d{d}: ");
+    let t0 = Instant::now();
+    let wax = match q_rep.apply_op3_no_bwd(
+        &k,
+        &v,
+        &WaxSdpa {
+            scale: scale as f32,
+            launches: 1,
+        },
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("wax entry failed: {e}");
+            return Ok(());
+        }
+    };
+    device.synchronize()?;
+    let jit_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let reference = sdpa_reference(
+        &q.to_dtype(DType::F32)?,
+        &k.to_dtype(DType::F32)?,
+        &v.to_dtype(DType::F32)?,
+        scale,
+        gqa,
+    )?
+    .to_dtype(dtype)?;
+    let candle = sdpa_reference(&q, &k, &v, scale, gqa)?;
+    let (wc_max, _, wc_n) = diff(&wax, &candle)?;
+    let (wr_max, _, wr_n) = diff(&wax, &reference)?;
+    let (cr_max, _, cr_n) = diff(&candle, &reference)?;
+    println!(
+        "wax-vs-candle max {wc_max:.3e} ({wc_n} differ)  wax-vs-f32ref max {wr_max:.3e} ({wr_n})  candle-vs-f32ref max {cr_max:.3e} ({cr_n})  first call incl. JIT {jit_ms:.0} ms"
+    );
+    if iters > 0 {
+        let c_us = timed(device, iters, || sdpa_reference(&q, &k, &v, scale, gqa))?;
+        let w_us = timed(device, 1, || {
+            Ok(q_rep.apply_op3_no_bwd(
+                &k,
+                &v,
+                &WaxSdpa {
+                    scale: scale as f32,
+                    launches: iters,
+                },
+            )?)
+        })? / iters as f64;
+        println!("       timing over {iters} launches: candle (matmul+softmax+matmul) {c_us:.1} us/call, wax-cutile {w_us:.1} us/launch");
+    }
+    Ok(())
+}
+
 /// Max and mean absolute difference, and how many elements differ, over f32 copies.
 fn diff(a: &Tensor, b: &Tensor) -> Result<(f64, f64, usize)> {
     let a = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
@@ -659,6 +1081,9 @@ struct Args {
     /// Entry to run: "nv" (wax bodies, block-relative stores), "exact" or "padded" (wax verbatim).
     #[arg(long, default_value = "nv")]
     variant: String,
+    /// Restrict to one kernel: rope, rms or sdpa.
+    #[arg(long)]
+    only: Option<String>,
 }
 
 fn dtypes(args: &Args) -> Vec<DType> {
@@ -830,23 +1255,38 @@ fn main() -> Result<()> {
         _ => Variant::Nv,
     };
     println!("variant: {}", args.variant);
+    let run = |k: &str| args.only.as_deref().is_none_or(|o| o == k);
     for dtype in dtypes(&args) {
-        for dims in [
-            (2, 8, 128, 64),
-            (2, 8, 128, 128),
-            (1, 32, 512, 128),
-            (2, 8, 128, 96),
-        ] {
-            rope_case(&device, dtype, dims, args.iters, variant)?;
+        if run("rope") {
+            for dims in [
+                (2, 8, 128, 64),
+                (2, 8, 128, 128),
+                (1, 32, 512, 128),
+                (2, 8, 128, 96),
+            ] {
+                rope_case(&device, dtype, dims, args.iters, variant)?;
+            }
         }
-        for (rows, n) in [
-            (256, 768),
-            (256, 1024),
-            (256, 2048),
-            (256, 4096),
-            (2048, 4096),
-        ] {
-            rms_case(&device, dtype, rows, n, args.iters, variant)?;
+        if run("rms") {
+            for (rows, n) in [
+                (256, 768),
+                (256, 1024),
+                (256, 2048),
+                (256, 4096),
+                (2048, 4096),
+            ] {
+                rms_case(&device, dtype, rows, n, args.iters, variant)?;
+            }
+        }
+        if run("sdpa") {
+            for dims in [
+                (16, 8, 1024, 128),
+                (16, 8, 4096, 128),
+                (4, 1, 2048, 256),
+                (32, 32, 1000, 64),
+            ] {
+                sdpa_case(&device, dtype, dims, args.iters)?;
+            }
         }
     }
     Ok(())
