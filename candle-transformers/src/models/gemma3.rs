@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use candle::{DType, Device, Module, Result, Tensor, D};
+use candle_nn::rotary_emb::{RopeConfig, RotaryEmbedding};
 use candle_nn::{linear_b as linear, Activation, Linear, VarBuilder};
 
 #[derive(serde::Deserialize, Debug, Clone)]
@@ -58,57 +59,6 @@ impl Module for RmsNorm {
         x_normed
             .to_dtype(x_dtype)?
             .broadcast_mul(&(&self.weight + 1.0)?)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct RotaryEmbedding {
-    sin: Tensor,
-    cos: Tensor,
-}
-
-impl RotaryEmbedding {
-    fn new(
-        dtype: DType,
-        cfg: &Config,
-        dev: &Device,
-        sliding_window: Option<usize>,
-    ) -> Result<Self> {
-        let dim = cfg.head_dim;
-        let max_seq_len = cfg.max_position_embeddings;
-        let rope_freq = if sliding_window.is_some() {
-            cfg.rope_local_base_freq
-        } else {
-            cfg.rope_theta
-        };
-        let inv_freq: Vec<_> = (0..dim)
-            .step_by(2)
-            .map(|i| 1f32 / rope_freq.powf(i as f64 / dim as f64) as f32)
-            .collect();
-        let inv_freq_len = inv_freq.len();
-        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?.to_dtype(dtype)?;
-        let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
-            .to_dtype(dtype)?
-            .reshape((max_seq_len, 1))?;
-        let freqs = t.matmul(&inv_freq)?;
-        Ok(Self {
-            sin: freqs.sin()?,
-            cos: freqs.cos()?,
-        })
-    }
-
-    fn apply_rotary_emb_qkv(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        seqlen_offset: usize,
-    ) -> Result<(Tensor, Tensor)> {
-        let (_b_sz, _h, seq_len, _n_embd) = q.dims4()?;
-        let cos = self.cos.narrow(0, seqlen_offset, seq_len)?;
-        let sin = self.sin.narrow(0, seqlen_offset, seq_len)?;
-        let q_embed = candle_nn::rotary_emb::rope(&q.contiguous()?, &cos, &sin)?;
-        let k_embed = candle_nn::rotary_emb::rope(&k.contiguous()?, &cos, &sin)?;
-        Ok((q_embed, k_embed))
     }
 }
 
@@ -241,7 +191,7 @@ impl Attention {
 
         let (query_states, key_states) =
             self.rotary_emb
-                .apply_rotary_emb_qkv(&query_states, &key_states, seqlen_offset)?;
+                .apply(&query_states, &key_states, seqlen_offset)?;
 
         let (key_states, value_states) = match &mut self.kv_cache {
             KvCache::Normal(cache) => cache.append(&key_states, &value_states)?,
@@ -323,12 +273,13 @@ impl DecoderLayer {
         vb: VarBuilder,
         sliding_window: Option<usize>,
     ) -> Result<Self> {
-        let rotary_emb = Arc::new(RotaryEmbedding::new(
-            vb.dtype(),
-            cfg,
-            vb.device(),
-            sliding_window,
-        )?);
+        let rope_theta = if sliding_window.is_some() {
+            cfg.rope_local_base_freq
+        } else {
+            cfg.rope_theta
+        };
+        let rope_cfg = RopeConfig::new(cfg.head_dim, rope_theta, cfg.max_position_embeddings);
+        let rotary_emb = Arc::new(RotaryEmbedding::new(&rope_cfg, vb.dtype(), vb.device())?);
         let self_attn = Attention::new(
             rotary_emb,
             use_flash_attn,
