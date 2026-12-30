@@ -32,6 +32,50 @@ fn kv_cache() -> Result<()> {
 }
 
 #[test]
+fn kv_cache_grows_on_demand() -> Result<()> {
+    let mut cache = candle_nn::kv_cache::Cache::new(0, 4096);
+    let t = Tensor::arange(0f32, 3., &Device::Cpu)?;
+    cache.append(&t)?;
+    let allocated = cache.all_data().as_ref().unwrap().dim(0)?;
+    assert!((3..4096).contains(&allocated), "allocated {allocated}");
+    assert_eq!(cache.max_seq_len(), 4096);
+    let t = Tensor::arange(3f32, 1500., &Device::Cpu)?;
+    cache.append(&t)?;
+    assert_eq!(cache.current_seq_len(), 1500);
+    let allocated = cache.all_data().as_ref().unwrap().dim(0)?;
+    assert!((1500..=4096).contains(&allocated), "allocated {allocated}");
+    let data = cache.current_data()?.unwrap().to_vec1::<f32>()?;
+    assert!(data.iter().enumerate().all(|(i, &v)| v == i as f32));
+    // Past the configured maximum the cache keeps going, as before.
+    let t = Tensor::arange(1500f32, 4200., &Device::Cpu)?;
+    cache.append(&t)?;
+    assert_eq!(cache.current_seq_len(), 4200);
+    assert_eq!(cache.max_seq_len(), 8192);
+    let data = cache.current_data()?.unwrap().to_vec1::<f32>()?;
+    assert!(data.iter().enumerate().all(|(i, &v)| v == i as f32));
+    Ok(())
+}
+
+#[test]
+fn raw_interleaved_kv_cache_grows_on_demand() {
+    use candle_nn::kv_cache::RawInterleavedKvCache;
+    for max_seq in [0, 4096] {
+        let mut cache = RawInterleavedKvCache::new(2, 4, max_seq);
+        let k: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let v: Vec<f32> = (0..8).map(|i| 100. + i as f32).collect();
+        for _ in 0..600 {
+            cache.write_kv(&k, &v);
+        }
+        assert_eq!(cache.len(), 600);
+        let data = cache.data();
+        assert_eq!(data.len(), 600 * 2 * 2 * 4);
+        // Head 1 of the last position: K then V.
+        let last = &data[599 * 16 + 8..600 * 16];
+        assert_eq!(last, &[4., 5., 6., 7., 104., 105., 106., 107.]);
+    }
+}
+
+#[test]
 fn rotating_kv_cache() -> Result<()> {
     let mut cache = candle_nn::kv_cache::RotatingCache::new(0, 6);
     for _ in [0, 1] {

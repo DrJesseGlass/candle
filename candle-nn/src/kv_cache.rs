@@ -2,6 +2,10 @@
 //!
 use candle::{DType, Device, Result, Tensor};
 
+/// Positions a cache allocates before its first append; the buffer then doubles as the
+/// sequence grows, up to the configured maximum.
+const INITIAL_SEQ_LEN: usize = 512;
+
 #[derive(Debug, Clone)]
 pub struct Cache {
     // all_data is an option on a Tensor, this makes it possible to only create the actual tensor
@@ -16,6 +20,11 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Creates a cache for sequences of up to `max_seq_len` positions along `dim`.
+    ///
+    /// The buffer is allocated on the first append and starts small, doubling as the
+    /// sequence grows until it reaches `max_seq_len`. A sequence that passes
+    /// `max_seq_len` keeps going; the cache grows in steps of the initial maximum.
     pub fn new(dim: usize, max_seq_len: usize) -> Self {
         Self {
             all_data: None,
@@ -57,22 +66,29 @@ impl Cache {
 
     pub fn append(&mut self, src: &Tensor) -> Result<()> {
         let seq_len = src.dim(self.dim)?;
-        // This doesn't seem very idiomatic but because the creation can fail, it's tricky to use
-        // self.all_data.get_or_insert_with.
-        if self.all_data.is_none() {
-            let mut shape = src.dims().to_vec();
-            shape[self.dim] = self.max_seq_len;
-            let ad = Tensor::zeros(shape, src.dtype(), src.device())?;
-            self.all_data = Some(ad)
-        };
-        let ad = self.all_data.as_mut().unwrap();
-        while self.current_seq_len + seq_len > self.max_seq_len {
-            let mut shape = src.dims().to_vec();
-            shape[self.dim] = self.grow_by;
-            let next_ad = Tensor::zeros(shape, src.dtype(), src.device())?;
-            *ad = Tensor::cat(&[&*ad, &next_ad], self.dim)?;
+        let needed = self.current_seq_len + seq_len;
+        while needed > self.max_seq_len {
             self.max_seq_len += self.grow_by;
         }
+        let capacity = match self.all_data.as_ref() {
+            None => 0,
+            Some(ad) => ad.dim(self.dim)?,
+        };
+        if capacity < needed {
+            let new_capacity = needed
+                .max(2 * capacity)
+                .max(INITIAL_SEQ_LEN)
+                .min(self.max_seq_len);
+            let mut shape = src.dims().to_vec();
+            shape[self.dim] = new_capacity - capacity;
+            let next_ad = Tensor::zeros(shape, src.dtype(), src.device())?;
+            let ad = match self.all_data.as_ref() {
+                None => next_ad,
+                Some(ad) => Tensor::cat(&[ad, &next_ad], self.dim)?,
+            };
+            self.all_data = Some(ad);
+        }
+        let ad = self.all_data.as_mut().unwrap();
         ad.slice_set(src, self.dim, self.current_seq_len)?;
         self.current_seq_len += seq_len;
         Ok(())
@@ -1048,11 +1064,14 @@ pub struct RawInterleavedKvCache {
 }
 
 impl RawInterleavedKvCache {
-    /// Create a new cache with space for `max_seq` positions.
+    /// Create a new cache for up to `max_seq` positions.
+    ///
+    /// The buffer starts small and doubles as positions are written, so `max_seq` bounds
+    /// the initial allocation rather than the sequence.
     pub fn new(h_kv: usize, d: usize, max_seq: usize) -> Self {
         let pos_stride = h_kv * 2 * d;
         Self {
-            buf: vec![0f32; max_seq * pos_stride],
+            buf: vec![0f32; max_seq.min(INITIAL_SEQ_LEN) * pos_stride],
             h_kv,
             d,
             pos_stride,
@@ -1080,7 +1099,8 @@ impl RawInterleavedKvCache {
 
         // Grow buffer if needed
         if base + self.pos_stride > self.buf.len() {
-            self.buf.resize(self.buf.len() * 2, 0.0);
+            let new_len = (self.buf.len() * 2).max(base + self.pos_stride);
+            self.buf.resize(new_len, 0.0);
         }
 
         for h in 0..self.h_kv {
