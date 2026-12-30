@@ -1,6 +1,6 @@
 //! Rotary Embeddings
 //!
-use candle::{CpuStorage, Layout, Result, Shape, Tensor, D};
+use candle::{CpuStorage, DType, Device, Layout, Result, Shape, Tensor, D};
 use rayon::prelude::*;
 
 /// Interleaved variant of rotary embeddings.
@@ -853,4 +853,343 @@ pub fn rope_thd(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         candle::bail!("sin has to be contiguous in rope")
     }
     xs.apply_op3_no_bwd(cos, sin, &RotaryEmbThd)
+}
+
+/// Which of the rope kernels a [`RotaryEmbedding`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopeLayout {
+    /// Rotates the first half of the head against the second half, as Llama does: [`rope`].
+    Half,
+    /// Rotates adjacent pairs of elements, as GPT-J does: [`rope_i`].
+    Interleaved,
+    /// The half layout on `(batch, seq, heads, head_dim)` tensors: [`rope_thd`].
+    Thd,
+}
+
+/// How the base frequencies are scaled when the tables are built.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RopeScaling {
+    None,
+    /// Llama 3 frequency smoothing.
+    Llama3 {
+        factor: f32,
+        low_freq_factor: f32,
+        high_freq_factor: f32,
+        original_max_position_embeddings: usize,
+    },
+    /// YaRN, as DeepSeek-V2 uses it; the attention scale change stays with the model.
+    Yarn {
+        factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        mscale: f32,
+        mscale_all_dim: f32,
+        original_max_position_embeddings: usize,
+    },
+    /// Phi-3 LongRoPE: `short_factor` scales positions below
+    /// `original_max_position_embeddings`, `long_factor` the rest. Both have `dim / 2` entries.
+    LongRope {
+        short_factor: Vec<f32>,
+        long_factor: Vec<f32>,
+        original_max_position_embeddings: Option<usize>,
+    },
+}
+
+/// Settings for a [`RotaryEmbedding`].
+#[derive(Debug, Clone)]
+pub struct RopeConfig {
+    /// Rotated width. When it is smaller than the head dimension, the remaining elements
+    /// pass through unchanged.
+    pub dim: usize,
+    pub theta: f64,
+    pub max_position_embeddings: usize,
+    pub layout: RopeLayout,
+    pub scaling: RopeScaling,
+}
+
+impl RopeConfig {
+    /// The half layout with unscaled frequencies.
+    pub fn new(dim: usize, theta: f64, max_position_embeddings: usize) -> Self {
+        Self {
+            dim,
+            theta,
+            max_position_embeddings,
+            layout: RopeLayout::Half,
+            scaling: RopeScaling::None,
+        }
+    }
+
+    pub fn with_layout(mut self, layout: RopeLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    pub fn with_scaling(mut self, scaling: RopeScaling) -> Self {
+        self.scaling = scaling;
+        self
+    }
+}
+
+/// Rotary position embeddings with precomputed tables.
+///
+/// The tables are built in f32 and cast to the requested dtype at the end, so half
+/// precision models get correctly rounded angles at every position. Based on the shared
+/// struct proposed in huggingface/candle#1880.
+#[derive(Debug, Clone)]
+pub struct RotaryEmbedding {
+    cos: Tensor,
+    sin: Tensor,
+    layout: RopeLayout,
+}
+
+fn base_inv_freq(dim: usize, theta: f64) -> Vec<f32> {
+    (0..dim)
+        .step_by(2)
+        .map(|i| 1f32 / theta.powf(i as f64 / dim as f64) as f32)
+        .collect()
+}
+
+fn llama3_inv_freq(
+    inv_freq: Vec<f32>,
+    factor: f32,
+    low_freq_factor: f32,
+    high_freq_factor: f32,
+    original_max_position_embeddings: usize,
+) -> Vec<f32> {
+    let original = original_max_position_embeddings as f32;
+    let low_freq_wavelen = original / low_freq_factor;
+    let high_freq_wavelen = original / high_freq_factor;
+    inv_freq
+        .into_iter()
+        .map(|freq| {
+            let wavelen = 2. * std::f32::consts::PI / freq;
+            if wavelen < high_freq_wavelen {
+                freq
+            } else if wavelen > low_freq_wavelen {
+                freq / factor
+            } else {
+                let smooth =
+                    (original / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+                (1. - smooth) * freq / factor + smooth * freq
+            }
+        })
+        .collect()
+}
+
+fn yarn_correction_dim(num_rot: f32, dim: usize, base: f32, max_position_embeddings: usize) -> f32 {
+    (dim as f32 * (max_position_embeddings as f32 / (num_rot * 2. * std::f32::consts::PI)).ln())
+        / (2. * base.ln())
+}
+
+fn yarn_mscale(scale: f32, mscale: f32) -> f32 {
+    if scale <= 1. {
+        1.
+    } else {
+        0.1 * mscale * scale.ln() + 1.
+    }
+}
+
+/// Returns the YaRN frequencies and the factor the tables are multiplied by.
+#[allow(clippy::too_many_arguments)]
+fn yarn_inv_freq(
+    dim: usize,
+    theta: f64,
+    factor: f32,
+    beta_fast: f32,
+    beta_slow: f32,
+    mscale: f32,
+    mscale_all_dim: f32,
+    original_max_position_embeddings: usize,
+) -> (Vec<f32>, f32) {
+    let base = theta as f32;
+    let low = yarn_correction_dim(beta_fast, dim, base, original_max_position_embeddings)
+        .floor()
+        .max(0.);
+    let mut high = yarn_correction_dim(beta_slow, dim, base, original_max_position_embeddings)
+        .ceil()
+        .min(dim as f32 - 1.);
+    if low == high {
+        high += 0.001;
+    }
+    let inv_freq = (0..dim / 2)
+        .map(|i| {
+            let extra = 1f32 / base.powf(2. * i as f32 / dim as f32);
+            let inter = 1f32 / (factor * base.powf(2. * i as f32 / dim as f32));
+            // Weight of the unscaled frequency, 1 for the fastest rotations, 0 for the slowest.
+            let ramp = ((i as f32 - low) / (high - low)).clamp(0., 1.);
+            let mask = 1. - ramp;
+            inter * (1. - mask) + extra * mask
+        })
+        .collect();
+    let mscale = yarn_mscale(factor, mscale) / yarn_mscale(factor, mscale_all_dim);
+    (inv_freq, mscale)
+}
+
+/// Angles for positions `start..end`, shape `(end - start, inv_freq.len())`.
+fn angles(inv_freq: &[f32], start: usize, end: usize, device: &Device) -> Result<Tensor> {
+    let inv_freq = Tensor::new(inv_freq, device)?.reshape((1, ()))?;
+    let t = Tensor::arange(start as u32, end as u32, device)?
+        .to_dtype(DType::F32)?
+        .reshape(((), 1))?;
+    t.matmul(&inv_freq)
+}
+
+impl RotaryEmbedding {
+    pub fn new(cfg: &RopeConfig, dtype: DType, device: &Device) -> Result<Self> {
+        if cfg.dim == 0 || !cfg.dim.is_multiple_of(2) {
+            candle::bail!("rotary dim must be even and non-zero, got {}", cfg.dim)
+        }
+        let half = cfg.dim / 2;
+        let max = cfg.max_position_embeddings;
+        let inv_freq = base_inv_freq(cfg.dim, cfg.theta);
+        let mut scale = 1f32;
+        let freqs = match &cfg.scaling {
+            RopeScaling::None => angles(&inv_freq, 0, max, device)?,
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            } => {
+                let inv_freq = llama3_inv_freq(
+                    inv_freq,
+                    *factor,
+                    *low_freq_factor,
+                    *high_freq_factor,
+                    *original_max_position_embeddings,
+                );
+                angles(&inv_freq, 0, max, device)?
+            }
+            RopeScaling::Yarn {
+                factor,
+                beta_fast,
+                beta_slow,
+                mscale,
+                mscale_all_dim,
+                original_max_position_embeddings,
+            } => {
+                let (inv_freq, mscale) = yarn_inv_freq(
+                    cfg.dim,
+                    cfg.theta,
+                    *factor,
+                    *beta_fast,
+                    *beta_slow,
+                    *mscale,
+                    *mscale_all_dim,
+                    *original_max_position_embeddings,
+                );
+                scale = mscale;
+                angles(&inv_freq, 0, max, device)?
+            }
+            RopeScaling::LongRope {
+                short_factor,
+                long_factor,
+                original_max_position_embeddings,
+            } => {
+                if short_factor.len() != half || long_factor.len() != half {
+                    candle::bail!(
+                        "longrope factors must have {half} entries, got {} and {}",
+                        short_factor.len(),
+                        long_factor.len()
+                    )
+                }
+                let scaled = |factors: &[f32]| -> Vec<f32> {
+                    inv_freq.iter().zip(factors).map(|(f, s)| s * f).collect()
+                };
+                match *original_max_position_embeddings {
+                    Some(original) if original < max => Tensor::cat(
+                        &[
+                            angles(&scaled(short_factor), 0, original, device)?,
+                            angles(&scaled(long_factor), original, max, device)?,
+                        ],
+                        0,
+                    )?,
+                    _ => angles(&scaled(short_factor), 0, max, device)?,
+                }
+            }
+        };
+        let (cos, sin) = if scale == 1. {
+            (freqs.cos()?, freqs.sin()?)
+        } else {
+            (
+                (freqs.cos()? * scale as f64)?,
+                (freqs.sin()? * scale as f64)?,
+            )
+        };
+        Ok(Self {
+            cos: cos.to_dtype(dtype)?,
+            sin: sin.to_dtype(dtype)?,
+            layout: cfg.layout,
+        })
+    }
+
+    /// The cosine table, shape `(max_position_embeddings, dim / 2)`.
+    pub fn cos(&self) -> &Tensor {
+        &self.cos
+    }
+
+    /// The sine table, shape `(max_position_embeddings, dim / 2)`.
+    pub fn sin(&self) -> &Tensor {
+        &self.sin
+    }
+
+    pub fn layout(&self) -> RopeLayout {
+        self.layout
+    }
+
+    /// The rotated width.
+    pub fn dim(&self) -> Result<usize> {
+        Ok(self.cos.dim(1)? * 2)
+    }
+
+    /// Rotates `q` and `k`, whose positions start at `offset`.
+    pub fn apply(&self, q: &Tensor, k: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
+        let seq_dim = match self.layout {
+            RopeLayout::Thd => 1,
+            _ => 2,
+        };
+        let seq_len = q.dim(seq_dim)?;
+        let cos = self.cos.narrow(0, offset, seq_len)?;
+        let sin = self.sin.narrow(0, offset, seq_len)?;
+        Ok((
+            self.rotate_with(q, &cos, &sin)?,
+            self.rotate_with(k, &cos, &sin)?,
+        ))
+    }
+
+    /// Rotates one tensor, whose positions start at `offset`.
+    pub fn rotate(&self, x: &Tensor, offset: usize) -> Result<Tensor> {
+        let seq_dim = match self.layout {
+            RopeLayout::Thd => 1,
+            _ => 2,
+        };
+        let seq_len = x.dim(seq_dim)?;
+        let cos = self.cos.narrow(0, offset, seq_len)?;
+        let sin = self.sin.narrow(0, offset, seq_len)?;
+        self.rotate_with(x, &cos, &sin)
+    }
+
+    fn rotate_with(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+        let dim = self.dim()?;
+        let head_dim = x.dim(D::Minus1)?;
+        let (x_rot, x_pass) = if head_dim == dim {
+            (x.contiguous()?, None)
+        } else if head_dim > dim {
+            (
+                x.narrow(D::Minus1, 0, dim)?.contiguous()?,
+                Some(x.narrow(D::Minus1, dim, head_dim - dim)?),
+            )
+        } else {
+            candle::bail!("head dim {head_dim} is smaller than the rotary dim {dim}")
+        };
+        let rotated = match self.layout {
+            RopeLayout::Half => rope(&x_rot, cos, sin)?,
+            RopeLayout::Interleaved => rope_i(&x_rot, cos, sin)?,
+            RopeLayout::Thd => rope_thd(&x_rot, cos, sin)?,
+        };
+        match x_pass {
+            None => Ok(rotated),
+            Some(x_pass) => Tensor::cat(&[&rotated, &x_pass], D::Minus1),
+        }
+    }
 }
