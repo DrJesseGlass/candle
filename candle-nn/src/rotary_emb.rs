@@ -1093,8 +1093,14 @@ impl RotaryEmbedding {
                         long_factor.len()
                     )
                 }
+                // Divide once instead of scaling the base table, which is what the phi3
+                // code did; the two differ by an ulp that long positions amplify.
                 let scaled = |factors: &[f32]| -> Vec<f32> {
-                    inv_freq.iter().zip(factors).map(|(f, s)| s * f).collect()
+                    (0..cfg.dim)
+                        .step_by(2)
+                        .zip(factors)
+                        .map(|(i, s)| s / cfg.theta.powf(i as f64 / cfg.dim as f64) as f32)
+                        .collect()
                 };
                 match *original_max_position_embeddings {
                     Some(original) if original < max => Tensor::cat(

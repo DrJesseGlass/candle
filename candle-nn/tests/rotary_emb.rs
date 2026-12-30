@@ -163,8 +163,14 @@ fn rope_scalings(dev: &Device) -> Result<()> {
     let short: Vec<f32> = (0..dim / 2).map(|i| 1. + i as f32 * 0.01).collect();
     let long: Vec<f32> = (0..dim / 2).map(|i| 1.5 + i as f32 * 0.05).collect();
     let original = 128;
-    let short_inv: Vec<f32> = base.iter().zip(&short).map(|(f, s)| s * f).collect();
-    let long_inv: Vec<f32> = base.iter().zip(&long).map(|(f, s)| s * f).collect();
+    let scaled = |factors: &[f32]| -> Vec<f32> {
+        (0..dim)
+            .step_by(2)
+            .zip(factors)
+            .map(|(i, s)| s / theta.powf(i as f64 / dim as f64) as f32)
+            .collect()
+    };
+    let (short_inv, long_inv) = (scaled(&short), scaled(&long));
     let longrope = Tensor::cat(
         &[
             angles(&short_inv, 0, original)?,
