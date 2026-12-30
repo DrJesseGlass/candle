@@ -1027,7 +1027,13 @@ fn sdpa_case(
         "wax-vs-candle max {wc_max:.3e} ({wc_n} differ)  wax-vs-f32ref max {wr_max:.3e} ({wr_n})  candle-vs-f32ref max {cr_max:.3e} ({cr_n})  first call incl. JIT {jit_ms:.0} ms"
     );
     if iters > 0 {
-        let c_us = timed(device, iters, || sdpa_reference(&q, &k, &v, scale, gqa))?;
+        let c_us = timed(device, iters, || {
+            let mut out = sdpa_reference(&q, &k, &v, scale, gqa)?;
+            for _ in 1..iters {
+                out = sdpa_reference(&q, &k, &v, scale, gqa)?;
+            }
+            Ok(out)
+        })?;
         let w_us = timed(device, 1, || {
             Ok(q_rep.apply_op3_no_bwd(
                 &k,
