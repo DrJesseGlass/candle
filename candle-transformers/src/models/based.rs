@@ -6,6 +6,7 @@
 //! - [Blogpost](https://hazyresearch.stanford.edu/blog/2024-03-03-based)
 
 use candle::{DType, Device, IndexOp, Module, Result, Tensor, D};
+use candle_nn::rotary_emb::{RopeConfig, RotaryEmbedding};
 use candle_nn::{
     conv1d_no_bias, linear, linear_no_bias, ops::softmax_last_dim, rms_norm, Conv1d, Conv1dConfig,
     Func, Linear, RmsNorm, VarBuilder,
@@ -304,47 +305,6 @@ impl LinearAttention {
 }
 
 // Rotary embeddings used in local attention.
-#[derive(Debug, Clone)]
-struct RotaryEmbedding {
-    sin: Tensor,
-    cos: Tensor,
-}
-
-impl RotaryEmbedding {
-    fn new(dtype: DType, cfg: &Config, dev: &Device) -> Result<Self> {
-        let dim = cfg.hidden_size / cfg.num_attention_heads;
-        let max_seq_len = 2048; // Hardcoded, missing from config.
-        let inv_freq: Vec<_> = (0..dim)
-            .step_by(2)
-            .map(|i| 1f32 / cfg.rope_theta.powf(i as f64 / dim as f64) as f32)
-            .collect();
-        let inv_freq_len = inv_freq.len();
-        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?.to_dtype(dtype)?;
-        let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
-            .to_dtype(dtype)?
-            .reshape((max_seq_len, 1))?;
-        let freqs = t.matmul(&inv_freq)?;
-        Ok(Self {
-            sin: freqs.sin()?,
-            cos: freqs.cos()?,
-        })
-    }
-
-    fn apply_rotary_emb_qkv(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        seqlen_offset: usize,
-    ) -> Result<(Tensor, Tensor)> {
-        let (_b_sz, _h, seq_len, _n_embd) = q.dims4()?;
-        let cos = self.cos.narrow(0, seqlen_offset, seq_len)?;
-        let sin = self.sin.narrow(0, seqlen_offset, seq_len)?;
-        let q_embed = candle_nn::rotary_emb::rope(&q.contiguous()?, &cos, &sin)?;
-        let k_embed = candle_nn::rotary_emb::rope(&k.contiguous()?, &cos, &sin)?;
-        Ok((q_embed, k_embed))
-    }
-}
-
 // Local attention using a small sliding window.
 #[derive(Debug, Clone)]
 struct SlidingWindowAttention {
@@ -364,7 +324,13 @@ impl SlidingWindowAttention {
         let head_dim = hidden_size / num_heads;
         let out_proj = linear_no_bias(hidden_size, hidden_size, vb.pp("out_proj"))?;
         let wqkv = linear_no_bias(hidden_size, hidden_size * 3, vb.pp("Wqkv"))?;
-        let rotary_emb = Arc::new(RotaryEmbedding::new(vb.dtype(), cfg, vb.device())?);
+        // The sequence length is hardcoded, it is missing from the config.
+        let rope_cfg = RopeConfig::new(
+            cfg.hidden_size / cfg.num_attention_heads,
+            cfg.rope_theta,
+            2048,
+        );
+        let rotary_emb = Arc::new(RotaryEmbedding::new(&rope_cfg, vb.dtype(), vb.device())?);
         Ok(Self {
             wqkv,
             out_proj,
@@ -401,9 +367,7 @@ impl SlidingWindowAttention {
             .reshape((b_sz, q_len, self.num_heads, self.head_dim))?
             .transpose(1, 2)?;
 
-        let (q, k) = self
-            .rotary_emb
-            .apply_rotary_emb_qkv(&q, &k, seqlen_offset)?;
+        let (q, k) = self.rotary_emb.apply(&q, &k, seqlen_offset)?;
 
         let (k, v) = match &self.kv_cache {
             None => (k, v),
