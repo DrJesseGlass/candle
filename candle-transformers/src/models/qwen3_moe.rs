@@ -1,11 +1,12 @@
 use crate::{
     fused_moe::{FusedMoe, MoeCfg},
     models::{
-        qwen3::{Config as Qwen3Config, Qwen3Attention, Qwen3MLP, Qwen3RotaryEmbedding},
+        qwen3::{Config as Qwen3Config, Qwen3Attention, Qwen3MLP},
         with_tracing::{linear_no_bias, Linear, RmsNorm},
     },
 };
 use candle::{DType, Device, Module, Result, Tensor, D};
+use candle_nn::rotary_emb::RotaryEmbedding;
 use candle_nn::{Activation, VarBuilder};
 use std::sync::Arc;
 
@@ -205,7 +206,7 @@ impl DecoderLayer {
     fn new(
         layer_idx: usize,
         cfg: &Config,
-        rotary: Arc<Qwen3RotaryEmbedding>,
+        rotary: Arc<RotaryEmbedding>,
         vb: VarBuilder,
     ) -> Result<Self> {
         let self_attn = Qwen3Attention::new(&cfg.into(), rotary, vb.pp("self_attn"))?;
@@ -274,9 +275,10 @@ impl Model {
     pub fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         let embed_tokens =
             candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("model.embed_tokens"))?;
-        let rotary = Arc::new(Qwen3RotaryEmbedding::new(
+        let qwen3_cfg: Qwen3Config = cfg.into();
+        let rotary = Arc::new(RotaryEmbedding::new(
+            &qwen3_cfg.rope_config(),
             vb.dtype(),
-            &cfg.into(),
             vb.device(),
         )?);
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);

@@ -3,6 +3,7 @@ use crate::{
     utils::repeat_kv,
 };
 use candle::{DType, Device, Module, Result, Tensor};
+use candle_nn::rotary_emb::{RopeConfig, RotaryEmbedding};
 use candle_nn::{kv_cache::ConcatKvCache, Activation, VarBuilder};
 use std::sync::Arc;
 
@@ -32,40 +33,9 @@ pub struct Config {
     pub hidden_act: Activation,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Qwen3RotaryEmbedding {
-    sin: Tensor,
-    cos: Tensor,
-}
-
-impl Qwen3RotaryEmbedding {
-    pub(crate) fn new(dtype: DType, cfg: &Config, dev: &Device) -> Result<Self> {
-        let dim = cfg.head_dim;
-        let max_seq_len = cfg.max_position_embeddings;
-        let inv_freq: Vec<_> = (0..dim)
-            .step_by(2)
-            .map(|i| 1f32 / cfg.rope_theta.powf(i as f64 / dim as f64) as f32)
-            .collect();
-        let inv_freq_len = inv_freq.len();
-        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?.to_dtype(DType::F32)?;
-        let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
-            .to_dtype(DType::F32)?
-            .reshape((max_seq_len, 1))?;
-        let freqs = t.matmul(&inv_freq)?;
-        Ok(Self {
-            sin: freqs.sin()?.to_dtype(dtype)?,
-            cos: freqs.cos()?.to_dtype(dtype)?,
-        })
-    }
-
-    /// Apply RoPE (q, k shape: B x H x L x D)
-    pub(crate) fn apply(&self, q: &Tensor, k: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
-        let (_, _, seq_len, _) = q.dims4()?;
-        let cos = self.cos.narrow(0, offset, seq_len)?;
-        let sin = self.sin.narrow(0, offset, seq_len)?;
-        let q_embed = candle_nn::rotary_emb::rope(&q.contiguous()?, &cos, &sin)?;
-        let k_embed = candle_nn::rotary_emb::rope(&k.contiguous()?, &cos, &sin)?;
-        Ok((q_embed, k_embed))
+impl Config {
+    pub(crate) fn rope_config(&self) -> RopeConfig {
+        RopeConfig::new(self.head_dim, self.rope_theta, self.max_position_embeddings)
     }
 }
 
@@ -113,14 +83,14 @@ pub(crate) struct Qwen3Attention {
     head_dim: usize,
     hidden_size: usize,
     // utils
-    rotary_emb: Arc<Qwen3RotaryEmbedding>,
+    rotary_emb: Arc<RotaryEmbedding>,
     kv_cache: ConcatKvCache,
 }
 
 impl Qwen3Attention {
     pub(crate) fn new(
         cfg: &Config,
-        rotary_emb: Arc<Qwen3RotaryEmbedding>,
+        rotary_emb: Arc<RotaryEmbedding>,
         vb: VarBuilder,
     ) -> Result<Self> {
         if cfg.use_sliding_window {
@@ -365,7 +335,7 @@ struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    fn new(cfg: &Config, rotary: Arc<Qwen3RotaryEmbedding>, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, rotary: Arc<RotaryEmbedding>, vb: VarBuilder) -> Result<Self> {
         let self_attn = Qwen3Attention::new(cfg, rotary, vb.pp("self_attn"))?;
         let mlp = Qwen3MLP::new(cfg, vb.pp("mlp"))?;
         let ln1 = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))?;
@@ -417,7 +387,11 @@ impl Model {
         }
         let embed_tokens =
             candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("model.embed_tokens"))?;
-        let rotary = Arc::new(Qwen3RotaryEmbedding::new(vb.dtype(), cfg, vb.device())?);
+        let rotary = Arc::new(RotaryEmbedding::new(
+            &cfg.rope_config(),
+            vb.dtype(),
+            vb.device(),
+        )?);
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let vb_l = vb.pp("model.layers");
         for i in 0..cfg.num_hidden_layers {
