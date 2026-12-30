@@ -2380,7 +2380,8 @@ impl BackendStorage for CudaStorage {
         if el_count == 0 {
             return Ok(());
         }
-        let cfg = launch_cfg_for(el_count)?;
+        // Only the strided path launches a kernel; contiguous copies are a memcpy of any size.
+        let cfg = || launch_cfg_for(el_count);
         let dev = &self.device;
         let ds = SlicePtrOrNull::params_from_layout(dev, src_l)?;
         match (&self.slice, &mut dst.slice) {
@@ -2397,7 +2398,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::F16(src), CudaStorageSlice::F16(dst)) => {
@@ -2413,7 +2414,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::F32(src), CudaStorageSlice::F32(dst)) => {
@@ -2429,7 +2430,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::U8(src), CudaStorageSlice::U8(dst)) => {
@@ -2445,7 +2446,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::U32(src), CudaStorageSlice::U32(dst)) => {
@@ -2461,7 +2462,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::I16(src), CudaStorageSlice::I16(dst)) => {
@@ -2477,7 +2478,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::I32(src), CudaStorageSlice::I32(dst)) => {
@@ -2493,7 +2494,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::I64(src), CudaStorageSlice::I64(dst)) => {
@@ -2509,7 +2510,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::F64(src), CudaStorageSlice::F64(dst)) => {
@@ -2525,7 +2526,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::F8E4M3(src), CudaStorageSlice::F8E4M3(dst)) => {
@@ -2541,7 +2542,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             _ => Err(CudaError::InternalError(
