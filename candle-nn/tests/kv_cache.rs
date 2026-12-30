@@ -34,6 +34,9 @@ fn kv_cache() -> Result<()> {
 #[test]
 fn kv_cache_grows_on_demand() -> Result<()> {
     let mut cache = candle_nn::kv_cache::Cache::new(0, 4096);
+    // An empty first append still creates the buffer.
+    cache.append(&Tensor::zeros(0, candle::DType::F32, &Device::Cpu)?)?;
+    assert!(cache.all_data().is_some());
     let t = Tensor::arange(0f32, 3., &Device::Cpu)?;
     cache.append(&t)?;
     let allocated = cache.all_data().as_ref().unwrap().dim(0)?;

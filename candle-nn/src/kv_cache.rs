@@ -74,7 +74,7 @@ impl Cache {
             None => 0,
             Some(ad) => ad.dim(self.dim)?,
         };
-        if capacity < needed {
+        if self.all_data.is_none() || capacity < needed {
             let new_capacity = needed
                 .max(2 * capacity)
                 .max(INITIAL_SEQ_LEN)
