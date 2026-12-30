@@ -24,6 +24,20 @@ pub use device::{CudaDevice, DeviceId};
 pub use error::{CudaError, WrapErr};
 pub use utils::{Map1, Map1Any, Map2, Map2Any, Map2InPlace, Map3, S};
 
+/// Launch configuration for a kernel that indexes `n` elements with one thread each.
+///
+/// The kernels take 32-bit element counts, so this fails instead of wrapping when `n` does
+/// not fit; see https://github.com/huggingface/candle/issues/3604.
+pub fn launch_cfg_for(n: usize) -> Result<LaunchConfig> {
+    match u32::try_from(n) {
+        Ok(n) => Ok(LaunchConfig::for_num_elems(n)),
+        Err(_) => crate::bail!(
+            "cannot launch a cuda kernel over {n} elements, the kernels index with 32 bits (max {})",
+            u32::MAX
+        ),
+    }
+}
+
 type ParamCache = HashMap<(DeviceId, Vec<usize>), Arc<CudaSlice<usize>>>;
 
 static CUDA_PARAM_CACHE: OnceLock<Mutex<ParamCache>> = OnceLock::new();
@@ -145,7 +159,7 @@ impl Map1 for Affine {
         let shape = layout.shape();
         let dims = shape.dims();
         let el = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(el as u32);
+        let cfg = launch_cfg_for(el)?;
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>("affine"), &kernels::AFFINE)?;
@@ -176,7 +190,7 @@ impl Map1 for Elu {
         let shape = layout.shape();
         let dims = shape.dims();
         let el = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(el as u32);
+        let cfg = launch_cfg_for(el)?;
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>("uelu"), &kernels::UNARY)?;
@@ -221,7 +235,7 @@ impl Map1 for Im2Col1D {
         let dims = shape.dims();
         let l_out = self.l_out(dims[2]);
         let threads = dims[0] * l_out * dims[1];
-        let cfg = LaunchConfig::for_num_elems(threads as u32);
+        let cfg = launch_cfg_for(threads)?;
         let ds = SlicePtrOrNull::params_from_vec(dev, [dims, layout.stride()].concat())?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>("im2col1d"), &kernels::CONV)?;
@@ -272,7 +286,7 @@ impl Map1 for Im2Col {
         let dims = shape.dims();
         let (h_out, w_out) = self.hw_out(dims[2], dims[3]);
         let dst_el = dims[0] * h_out * w_out * dims[1] * self.h_k * self.w_k;
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let ds = SlicePtrOrNull::params_from_vec(dev, [dims, layout.stride()].concat())?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>("im2col"), &kernels::CONV)?;
@@ -307,7 +321,7 @@ impl Map1 for Powf {
         let shape = layout.shape();
         let dims = shape.dims();
         let el = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(el as u32);
+        let cfg = launch_cfg_for(el)?;
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>("upowf"), &kernels::UNARY)?;
@@ -434,7 +448,7 @@ impl<U: UnaryOpT> Map1 for U {
         let shape = layout.shape();
         let dims = shape.dims();
         let el_count = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(el_count as u32);
+        let cfg = launch_cfg_for(el_count)?;
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src = &src.slice(layout.start_offset()..);
         let func = dev.get_or_load_func(&kernel_name::<T>(U::KERNEL), &kernels::UNARY)?;
@@ -490,7 +504,7 @@ impl Map1 for IndexSelect<'_> {
         let src_dim_size = src_l.dims()[self.2];
         let ids_dim_size = ids_shape.elem_count();
         let dst_el = ids_shape.elem_count() * left_size * right_size;
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
         // SAFETY: Set later by running the kernel.
         let out = unsafe { dev.alloc::<T>(dst_el)? };
@@ -537,7 +551,7 @@ impl Map1 for Gather<'_> {
             })?,
         };
         let el = ids_l.shape().elem_count();
-        let cfg = LaunchConfig::for_num_elems(el as u32);
+        let cfg = launch_cfg_for(el)?;
         let src = match src_l.contiguous_offsets() {
             Some((o1, o2)) => src.slice(o1..o2),
             None => Err(crate::Error::RequiresContiguous { op: "gather" }.bt())?,
@@ -604,7 +618,7 @@ impl Map2InPlace for IndexAdd<'_> {
         let src_dim_sz = src_l.dims()[dim];
         let dst_dim_sz = dst_l.dims()[dim];
         let ids_dim_sz = ids_l.dims()[0];
-        let cfg = LaunchConfig::for_num_elems((left_sz * right_sz) as u32);
+        let cfg = launch_cfg_for(left_sz * right_sz)?;
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
         let mut builder = func.builder();
         barg!(builder, ids);
@@ -657,7 +671,7 @@ impl Map2InPlace for Scatter<'_> {
         let right_sz: usize = src_l.dims()[dim + 1..].iter().product();
         let src_dim_sz = src_l.dims()[dim];
         let dst_dim_sz = dst_l.dims()[dim];
-        let cfg = LaunchConfig::for_num_elems((left_sz * right_sz) as u32);
+        let cfg = launch_cfg_for(left_sz * right_sz)?;
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
         let mut builder = func.builder();
         barg!(builder, ids);
@@ -709,7 +723,7 @@ impl Map2InPlace for ScatterAdd<'_> {
         let right_sz: usize = src_l.dims()[dim + 1..].iter().product();
         let src_dim_sz = src_l.dims()[dim];
         let dst_dim_sz = dst_l.dims()[dim];
-        let cfg = LaunchConfig::for_num_elems((left_sz * right_sz) as u32);
+        let cfg = launch_cfg_for(left_sz * right_sz)?;
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
         let mut builder = func.builder();
         barg!(builder, ids);
@@ -742,7 +756,7 @@ impl Map2 for Conv1D<'_> {
         let el = shape.elem_count();
         let l_out = p.l_out();
         let dst_el = p.c_out * l_out * p.b_size;
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let func = dev.get_or_load_func(&kernel_name::<T>("conv1d"), &kernels::CONV)?;
         // SAFETY: Set later by running the kernel.
         let out = unsafe { dev.alloc::<T>(dst_el)? };
@@ -789,7 +803,7 @@ impl Map2 for Conv2D<'_> {
 
         // SAFETY: Set later by running the kernel.
         let out = unsafe { dev.alloc::<T>(dst_el)? };
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let func = dev.get_or_load_func(&kernel_name::<T>("conv2d"), &kernels::CONV)?;
         let ds = if dims.len() == 4 {
             [dims, inp_l.stride(), k_l.dims(), k_l.stride()].concat()
@@ -826,7 +840,7 @@ impl Map1 for Col2Im1D {
         let dst_el = b_size * c_out * l_out;
         let mut im = unsafe { dev.alloc::<T>(dst_el)? };
 
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let func = dev.get_or_load_func(&kernel_name::<T>("col2im1d"), &kernels::CONV)?;
         let mut builder = func.builder();
         barg!(builder, dst_el, l_out, l_in, c_out, k_size, stride);
@@ -860,7 +874,7 @@ impl Map2 for ConvTranspose1D<'_> {
 
         // SAFETY: Set later by running the kernel.
         let out = unsafe { dev.alloc::<T>(dst_el)? };
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let func = dev.get_or_load_func(&kernel_name::<T>("conv_transpose1d"), &kernels::CONV)?;
         let ds = if dims.len() == 3 {
             [dims, inp_l.stride(), k_l.dims(), k_l.stride()].concat()
@@ -908,7 +922,7 @@ impl Map2 for ConvTranspose2D<'_> {
 
         // SAFETY: Set later by running the kernel.
         let out = unsafe { dev.alloc::<T>(dst_el)? };
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let func = dev.get_or_load_func(&kernel_name::<T>("conv_transpose2d"), &kernels::CONV)?;
         let ds = if dims.len() == 4 {
             [dims, inp_l.stride(), k_l.dims(), k_l.stride()].concat()
@@ -967,7 +981,7 @@ impl Map1 for Pool2D {
         let out_w = (dims[2] - self.w_k) / self.w_stride + 1;
         let out_h = (dims[3] - self.h_k) / self.h_stride + 1;
         let dst_el = out_w * out_h * dims[0] * dims[1];
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let kname = match self.op {
             PoolOp::Max => "max_pool2d",
             PoolOp::Avg => "avg_pool2d",
@@ -1010,7 +1024,7 @@ impl Map1 for UpsampleNearest2D {
         };
         let (out_w, out_h) = (self.0, self.1);
         let dst_el = out_w * out_h * dims[0] * dims[1];
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let func = dev.get_or_load_func(&kernel_name::<T>("upsample_nearest2d"), &kernels::CONV)?;
         // SAFETY: Set later by running the kernel.
         let out = unsafe { dev.alloc::<T>(dst_el)? };
@@ -1057,7 +1071,7 @@ impl Map1 for UpsampleBilinear2D {
 
         let (out_w, out_h) = (self.out_w, self.out_h);
         let dst_el = out_w * out_h * dims[0] * dims[1];
-        let cfg = LaunchConfig::for_num_elems(dst_el as u32);
+        let cfg = launch_cfg_for(dst_el)?;
         let func =
             dev.get_or_load_func(&kernel_name::<T>("upsample_bilinear2d"), &kernels::CONV)?;
 
@@ -1117,7 +1131,7 @@ impl Map2 for WhereCond<'_> {
         let shape = ids_l.shape();
         let dims = shape.dims();
         let el = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(el as u32);
+        let cfg = launch_cfg_for(el)?;
         let ds = SlicePtrOrNull::params_from_vec(
             dev,
             [dims, ids_l.stride(), layout_t.stride(), layout_f.stride()].concat(),
@@ -1153,7 +1167,7 @@ impl<U: crate::op::BinaryOpT> Map2 for U {
         let shape = lhs_l.shape();
         let dims = shape.dims();
         let elem_count = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(elem_count as u32);
+        let cfg = launch_cfg_for(elem_count)?;
         let dims_and_strides = if lhs_l.is_contiguous() && rhs_l.is_contiguous() {
             SlicePtrOrNull::Null
         } else {
@@ -1190,7 +1204,7 @@ impl Map2Any for Cmp {
         let shape = lhs_l.shape();
         let dims = shape.dims();
         let elem_count = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(elem_count as u32);
+        let cfg = launch_cfg_for(elem_count)?;
         let dims_and_strides = if lhs_l.is_contiguous() && rhs_l.is_contiguous() {
             SlicePtrOrNull::Null
         } else {
@@ -1528,7 +1542,7 @@ impl BackendStorage for CudaStorage {
         let shape = layout.shape();
         let dims = shape.dims();
         let el_count = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(el_count as u32);
+        let cfg = launch_cfg_for(el_count)?;
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let src_o = layout.start_offset();
         let ((src, _guard_src), kernel_name) = match &mut self.slice {
@@ -1567,7 +1581,7 @@ impl BackendStorage for CudaStorage {
         let shape = layout.shape();
         let dims = shape.dims();
         let el = shape.elem_count();
-        let cfg = LaunchConfig::for_num_elems(el as u32);
+        let cfg = launch_cfg_for(el)?;
         let dev = self.device();
         let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
         let start_o = layout.start_offset();
@@ -2346,7 +2360,7 @@ impl BackendStorage for CudaStorage {
             _ => Err(CudaError::InternalError("dtype mismatch in copy2d"))?,
         };
         let func = dev.get_or_load_func(kname, &kernels::FILL)?;
-        let cfg = LaunchConfig::for_num_elems(d1 * d2);
+        let cfg = launch_cfg_for(d1 as usize * d2 as usize)?;
         let mut builder = func.builder();
         barg!(builder, src);
         barg!(builder, dst);
@@ -2366,7 +2380,8 @@ impl BackendStorage for CudaStorage {
         if el_count == 0 {
             return Ok(());
         }
-        let cfg = LaunchConfig::for_num_elems(el_count as u32);
+        // Only the strided path launches a kernel; contiguous copies are a memcpy of any size.
+        let cfg = || launch_cfg_for(el_count);
         let dev = &self.device;
         let ds = SlicePtrOrNull::params_from_layout(dev, src_l)?;
         match (&self.slice, &mut dst.slice) {
@@ -2383,7 +2398,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::F16(src), CudaStorageSlice::F16(dst)) => {
@@ -2399,7 +2414,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::F32(src), CudaStorageSlice::F32(dst)) => {
@@ -2415,7 +2430,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::U8(src), CudaStorageSlice::U8(dst)) => {
@@ -2431,7 +2446,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::U32(src), CudaStorageSlice::U32(dst)) => {
@@ -2447,7 +2462,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::I16(src), CudaStorageSlice::I16(dst)) => {
@@ -2463,7 +2478,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::I32(src), CudaStorageSlice::I32(dst)) => {
@@ -2479,7 +2494,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::I64(src), CudaStorageSlice::I64(dst)) => {
@@ -2495,7 +2510,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::F64(src), CudaStorageSlice::F64(dst)) => {
@@ -2511,7 +2526,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             (CudaStorageSlice::F8E4M3(src), CudaStorageSlice::F8E4M3(dst)) => {
@@ -2527,7 +2542,7 @@ impl BackendStorage for CudaStorage {
                     builder.arg(&src);
                     builder.arg(&mut dst);
                     // SAFETY: ffi.
-                    unsafe { builder.launch(cfg) }.w()?;
+                    unsafe { builder.launch(cfg()?) }.w()?;
                 }
             }
             _ => Err(CudaError::InternalError(

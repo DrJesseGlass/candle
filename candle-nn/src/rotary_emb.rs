@@ -146,7 +146,7 @@ impl candle::CustomOp3 for RotaryEmbI {
                 0u32
             };
             let el = b * h * t * d;
-            let cfg = LaunchConfig::for_num_elems((el / 2) as u32);
+            let cfg = candle::cuda_backend::launch_cfg_for(el / 2)?;
             let func = dev.get_or_load_func(&kernel_name::<T>("rope_i"), &kernels::REDUCE)?;
             // SAFETY: Set later by running the kernel.
             let dst = unsafe { dev.alloc::<T>(el)? };
@@ -451,7 +451,7 @@ impl candle::CustomOp3 for RotaryEmb {
                 0u32
             };
             let el = b * h * t * d;
-            let cfg = LaunchConfig::for_num_elems((el / 2) as u32);
+            let cfg = candle::cuda_backend::launch_cfg_for(el / 2)?;
             let func = dev.get_or_load_func(&kernel_name::<T>("rope"), &kernels::REDUCE)?;
             // SAFETY: Set later by running the kernel.
             let dst = unsafe { dev.alloc::<T>(el)? };
@@ -725,7 +725,7 @@ impl candle::CustomOp3 for RotaryEmbThd {
                 0u32
             };
             let el = b * h * t * d;
-            let cfg = LaunchConfig::for_num_elems((el / 2) as u32);
+            let cfg = candle::cuda_backend::launch_cfg_for(el / 2)?;
             let func = dev.get_or_load_func(&kernel_name::<T>("rope_thd"), &kernels::REDUCE)?;
             // SAFETY: Set later by running the kernel.
             let dst = unsafe { dev.alloc::<T>(el)? };

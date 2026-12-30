@@ -107,7 +107,7 @@ impl candle::CustomOp1 for Sigmoid {
                 let shape = layout.shape();
                 let dims = shape.dims();
                 let el_count = shape.elem_count();
-                let cfg = LaunchConfig::for_num_elems(el_count as u32);
+                let cfg = candle::cuda_backend::launch_cfg_for(el_count)?;
                 let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
                 let src = &src.slice(layout.start_offset()..);
                 let func = dev.get_or_load_func(&kernel_name::<T>("usigmoid"), &kernels::UNARY)?;
